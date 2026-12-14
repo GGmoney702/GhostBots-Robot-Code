@@ -1,0 +1,25 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Simulation & logs
+sim/
+ctre_sim/
+logs/
+*.wpilog
+networktables.json
+networktables.json.bck
+preferences.ini
+simgui*.json
+.simgui-defaults/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.zip

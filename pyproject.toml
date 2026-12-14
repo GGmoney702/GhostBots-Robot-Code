@@ -1,0 +1,26 @@
+#
+# Use this configuration file to control what RobotPy packages are installed
+# on your RoboRIO
+#
+
+[tool.robotpy]
+# Team number for Abington GhostBots
+team_number = 10070
+
+# Version of robotpy this project depends on
+robotpy_version = "2026.2.2"
+
+# Which extra RobotPy components should be installed
+components = [
+    "apriltag",
+    "commands2",
+    "cscore",
+    "sim",
+]
+
+# Other pip packages to install on the RoboRIO (pinned for reproducible team builds)
+requires = [
+    "robotpy-rev==2026.0.4",
+    "phoenix6==26.3.0",
+    "robotpy-pathplannerlib==2026.1.2",
+]

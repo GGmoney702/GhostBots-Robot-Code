@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GhostBots 10070 - Robot Simulator</title>
+  <link rel="stylesheet" href="static/sim_dashboard.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Header bar -->
+    <header class="app-header">
+      <div class="brand-cluster">
+        <div class="wordmark">
+          <div class="wordmark-title-row">
+            <span class="wordmark-title">GhostBots 10070 - Robot Simulator</span>
+            <span class="sim-pill" title="Connected to Python simulation server (sim_server.py)">Simulation</span>
+          </div>
+          <div class="wordmark-sub">Abington Robotics | Field &amp; Teleop Simulator</div>
+        </div>
+      </div>
+
+      <!-- Distinct Server Connection & 50 Hz Control-Loop Health -->
+      <div class="health-cluster" aria-label="Connection and control loop status">
+        <div id="httpStatusChip" class="status-chip chip-err" title="HTTP connection to Python sim_server.py">
+          <span class="status-dot"></span>
+          <span id="httpStatusText">Server: Connecting…</span>
+        </div>
+        <div id="loopStatusChip" class="status-chip chip-err" title="50 Hz RobotPy TimedRobot control loop health">
+          <span class="status-dot"></span>
+          <span id="loopStatusText">Control Loop: Waiting…</span>
+        </div>
+      </div>
+
+      <!-- Robot Operating Mode Selector -->
+      <div class="mode-cluster" role="group" aria-label="Robot operating mode">
+        <span class="mode-cluster-label">Robot Mode:</span>
+        <button id="modeTeleopBtn" class="mode-btn active" onclick="simUI.sendAction({action:'set_mode', mode:'teleop'})" title="Enable 140s Teleop period (Driver + Assisted control)">
+          Teleop
+        </button>
+        <button id="modeAutoBtn" class="mode-btn" onclick="simUI.sendAction({action:'set_mode', mode:'auto'})" title="Enable 20s Autonomous period (runs selected Autonomous Routine)">
+          Autonomous
+        </button>
+        <button id="modeFullMatchAutoBtn" class="mode-btn" onclick="simUI.sendAction({action:'start_full_match_auto'})" title="Play the entire game automatically: 20 seconds Auto + 140 seconds Teleop, with Endgame during the final 30 seconds of Teleop.">
+          Full Match Auto
+        </button>
+        <button id="modeEndgameBtn" class="mode-btn" onclick="simUI.sendAction({action:'set_mode', mode:'endgame'})" title="Jump to final 30s Endgame period">
+          Endgame
+        </button>
+        <button id="modeDisabledBtn" class="mode-btn mode-disabled-btn" onclick="simUI.sendAction({action:'set_mode', mode:'disabled'})" title="Disable robot (zeroes all outputs)">
+          Disabled
+        </button>
+      </div>
+
+      <!-- Presentation, Demo, Engineering & Prominent Software Stop -->
+      <div class="header-actions">
+        <button id="btnToggleDemoStrip" class="toolbar-btn" onclick="simUI.toggleDemoStrip()" title="Show quick walkthrough steps">
+          Demo Steps
+        </button>
+        <button id="btnPresentationMode" class="toolbar-btn" onclick="simUI.togglePresentationMode()" title="Enlarge field and status labels for projector presentation (does not start robot motion)">
+          Presentation Mode
+        </button>
+        <button id="btnEngineeringDrawer" class="toolbar-btn hide-in-presentation" onclick="simUI.toggleEngineeringDrawer()" title="Open engineering telemetry, tuning, fault injection, and About info">
+          Engineering
+        </button>
+        <button class="toolbar-btn" onclick="simUI.toggleFullscreen()" title="Toggle browser fullscreen">
+          Fullscreen
+        </button>
+        <button class="stop-btn-header" onclick="simUI.sendAction({action:'stop_disable'})" title="Application software stop: immediately zeroes motor outputs and inhibits robot motion (does not replace physical Driver Station E-Stop)">
+          <span class="stop-square"></span>
+          <span>Stop</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Alert banner and demo strip -->
+    <div class="alert-stack">
+      <div id="primaryAlertBanner" class="status-banner hidden" role="status" aria-live="polite">
+        <span id="primaryAlertText">Status normal.</span>
+        <div class="banner-actions">
+          <button id="btnBannerReclaim" class="banner-action-btn" style="display:none;" onclick="simUI.reclaimSessionOwnership()">
+            Take Control in This Tab
+          </button>
+          <button id="btnBannerResume" class="banner-action-btn" style="display:none;" onclick="simUI.sendAction({action:'manual_drive'})">
+            Resume Manual Control
+          </button>
+          <button id="btnBannerUnstall" class="banner-action-btn" style="display:none;" onclick="simUI.sendAction({action:'toggle_fault', fault:'loop_stall'})">
+            Unfreeze 50 Hz Loop
+          </button>
+        </div>
+      </div>
+
+      <div id="demoWalkthroughStrip" class="demo-strip hidden">
+        <div class="demo-strip-title">
+          <span>Demo Steps:</span>
+          <div class="demo-steps-list">
+            <button id="demoStepBtn1" class="demo-step-btn active" onclick="simUI.runDemoWalkthroughStep(1)">
+              1. Field &amp; Robot
+            </button>
+            <button id="demoStepBtn2" class="demo-step-btn" onclick="simUI.runDemoWalkthroughStep(2)">
+              2. Manual Drive
+            </button>
+            <button id="demoStepBtn3" class="demo-step-btn" onclick="simUI.runDemoWalkthroughStep(3)">
+              3. Collect Fuel
+            </button>
+            <button id="demoStepBtn4" class="demo-step-btn" onclick="simUI.runDemoWalkthroughStep(4)">
+              4. Aim &amp; Shoot
+            </button>
+            <button id="demoStepBtn5" class="demo-step-btn" onclick="simUI.runDemoWalkthroughStep(5)">
+              5. Autonomous Cycle
+            </button>
+            <button id="demoStepBtn6" class="demo-step-btn" onclick="simUI.runDemoWalkthroughStep(6)">
+              6. Stop Simulation
+            </button>
+          </div>
+        </div>
+        <div id="demoStepInstruction" class="demo-step-desc">
+          Select a step above or use the controls on the left to demonstrate the simulator.
+        </div>
+      </div>
+    </div>
+
+    <!-- Main 3-column workspace -->
+    <main class="workspace-grid">
+      <!-- Left column: controls -->
+      <section class="panel-column controls-column" aria-label="Robot controls">
+        <!-- Operating Mode vs Control Owner -->
+        <div class="panel-card">
+          <div class="panel-header">
+            <h2 class="panel-title">Control Authority</h2>
+            <span class="panel-subtitle">Mode vs. Active Owner</span>
+          </div>
+          <div class="mode-vs-owner-box">
+            <div class="kv-mini">
+              <div class="kv-mini-label">Operating Mode</div>
+              <div id="ctrlOperatingModeVal" class="kv-mini-val">Teleop</div>
+            </div>
+            <div class="kv-mini">
+              <div class="kv-mini-label">Current Owner</div>
+              <div id="ctrlOwnerVal" class="kv-mini-val">Driver (Manual)</div>
+            </div>
+          </div>
+          <div id="controlAvailabilityNote" class="control-availability-note note-ok">
+            Manual driving (W/A/S/D) and shared-autonomy actions are ready.
+          </div>
+
+          <div class="action-btn-stack">
+            <button id="btnResumeManual" class="action-btn active-action" onclick="simUI.sendAction({action:'manual_drive'})">
+              <div class="action-btn-top">
+                <span class="action-btn-title">Resume manual control</span>
+                <span class="action-btn-badge">Driver</span>
+              </div>
+              <div id="descResumeManual" class="action-btn-desc">
+                Return immediately to direct driver control
+              </div>
+            </button>
+
+            <button id="btnCancelAssist" class="action-btn warn-outline" onclick="simUI.sendAction({action:'cancel'})">
+              <div class="action-btn-top">
+                <span class="action-btn-title">Cancel assistance</span>
+                <span class="action-btn-badge">Esc / Gamepad Back</span>
+              </div>
+              <div id="descCancelAssist" class="action-btn-desc">
+                Stop current assisted or autonomous routine and return to manual control
+              </div>
+            </button>
+          </div>
+        </div>
+
+        <!-- Shared-Autonomy & Autonomous Actions -->
+        <div class="panel-card">
+          <div class="panel-header">
+            <h2 class="panel-title">Assisted &amp; Autonomous Actions</h2>
+            <span class="panel-subtitle">Teleop Shared Autonomy</span>
+          </div>
+          <div class="action-btn-stack">
+            <button id="btnCollectFuel" class="action-btn" onclick="simUI.sendAction({action:'collect'})">
+              <div class="action-btn-top">
+                <span class="action-btn-title">Collect fuel</span>
+                <span class="action-btn-badge">Vision Assist</span>
+              </div>
+              <div id="descCollectFuel" class="action-btn-desc">
+                Drive toward the visible yellow Fuel ball and run the front intake
+              </div>
+            </button>
+
+            <button id="btnAimShoot" class="action-btn" onclick="simUI.sendAction({action:'aim_shoot'})">
+              <div class="action-btn-top">
+                <span class="action-btn-title">Aim &amp; shoot</span>
+                <span class="action-btn-badge">Hub Lock</span>
+              </div>
+              <div id="descAimShoot" class="action-btn-desc">
+                Align rear shooter with alliance Hub, spin up to 4000 RPM, and fire
+              </div>
+            </button>
+
+            <button id="btnStartCycle" class="action-btn primary" onclick="simUI.sendAction({action:'start_cycle'})">
+              <div class="action-btn-top">
+                <span class="action-btn-title">Start autonomous cycle</span>
+                <span class="action-btn-badge">Full Loop</span>
+              </div>
+              <div id="descStartCycle" class="action-btn-desc">
+                Continuously collect Fuel, pick closest Hub angle, pre-spin, and score
+              </div>
+            </button>
+
+            <button id="btnFullMatchAuto" class="action-btn primary" onclick="simUI.sendAction({action:'start_full_match_auto'})">
+              <div class="action-btn-top">
+                <span class="action-btn-title">Play full match automatically</span>
+                <span class="action-btn-badge">Full Auto Game</span>
+              </div>
+              <div id="descFullMatchAuto" class="action-btn-desc">
+                20 seconds Auto + 140 seconds Teleop, with Endgame during the final 30 seconds of Teleop.
+              </div>
+            </button>
+          </div>
+
+          <!-- Autonomous Period (20s) Routine Selection -->
+          <div style="margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--bg-surface-muted);">
+            <div style="font-size: 13px; font-weight: 700; color: var(--text-secondary);">
+              20s Autonomous Period Routine:
+            </div>
+            <div class="routine-selector-row">
+              <button id="btnRoutineDoNothing" class="routine-opt-btn active" onclick="simUI.sendAction({action:'set_auto_routine', routine:'do_nothing'})" title="Default auto: keeps all motors at 0.0 during Autonomous">
+                Do Nothing (Default)
+              </button>
+              <button id="btnRoutineFullAuto" class="routine-opt-btn" onclick="simUI.sendAction({action:'set_auto_routine', routine:'full_auto'})" title="Drives from starting line, shoots preloaded Fuel, and climbs Tower L1">
+                Full Auto (Shoot + Climb)
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Manual Driving & Mechanism Holds -->
+        <div class="panel-card">
+          <div class="panel-header">
+            <h2 class="panel-title">Manual Driving &amp; Mechanisms</h2>
+            <span class="panel-subtitle">W/A/S/D or Arrow Keys</span>
+          </div>
+          <div class="drive-pad-container">
+            <div class="wasd-grid">
+              <div></div>
+              <button id="padFwd" class="key-btn"
+                onpointerdown="simUI.startPadDrive('fwd')"
+                onpointerup="simUI.stopPadDrive('fwd')"
+                onpointerleave="simUI.stopPadDrive('fwd')"
+                onpointercancel="simUI.stopPadDrive('fwd')">
+                <span class="key-cap">W / ↑</span>
+                <span class="key-lbl">Forward</span>
+              </button>
+              <div></div>
+
+              <button id="padLeft" class="key-btn"
+                onpointerdown="simUI.startPadDrive('left')"
+                onpointerup="simUI.stopPadDrive('left')"
+                onpointerleave="simUI.stopPadDrive('left')"
+                onpointercancel="simUI.stopPadDrive('left')">
+                <span class="key-cap">A / ←</span>
+                <span class="key-lbl">Turn Left</span>
+              </button>
+              <button id="padRev" class="key-btn"
+                onpointerdown="simUI.startPadDrive('rev')"
+                onpointerup="simUI.stopPadDrive('rev')"
+                onpointerleave="simUI.stopPadDrive('rev')"
+                onpointercancel="simUI.stopPadDrive('rev')">
+                <span class="key-cap">S / ↓</span>
+                <span class="key-lbl">Reverse</span>
+              </button>
+              <button id="padRight" class="key-btn"
+                onpointerdown="simUI.startPadDrive('right')"
+                onpointerup="simUI.stopPadDrive('right')"
+                onpointerleave="simUI.stopPadDrive('right')"
+                onpointercancel="simUI.stopPadDrive('right')">
+                <span class="key-cap">D / →</span>
+                <span class="key-lbl">Turn Right</span>
+              </button>
+            </div>
+
+            <div class="hold-grid">
+              <button id="holdIntakeBtn" class="hold-btn"
+                onpointerdown="simUI.startMechanismHold('intake')"
+                onpointerup="simUI.stopMechanismHold('intake')"
+                onpointerleave="simUI.stopMechanismHold('intake')"
+                onpointercancel="simUI.stopMechanismHold('intake')">
+                Hold Intake
+              </button>
+              <button id="holdEjectBtn" class="hold-btn"
+                onpointerdown="simUI.startMechanismHold('eject')"
+                onpointerup="simUI.stopMechanismHold('eject')"
+                onpointerleave="simUI.stopMechanismHold('eject')"
+                onpointercancel="simUI.stopMechanismHold('eject')">
+                Hold Eject
+              </button>
+              <button id="holdClimbUpBtn" class="hold-btn"
+                onpointerdown="simUI.startMechanismHold('climb_up')"
+                onpointerup="simUI.stopMechanismHold('climb_up')"
+                onpointerleave="simUI.stopMechanismHold('climb_up')"
+                onpointercancel="simUI.stopMechanismHold('climb_up')">
+                Climb Up
+              </button>
+              <button id="holdClimbDownBtn" class="hold-btn"
+                onpointerdown="simUI.startMechanismHold('climb_down')"
+                onpointerup="simUI.stopMechanismHold('climb_down')"
+                onpointerleave="simUI.stopMechanismHold('climb_down')"
+                onpointercancel="simUI.stopMechanismHold('climb_down')">
+                Climb Down
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Endgame & Scenario Reset -->
+        <div class="panel-card">
+          <div class="panel-header">
+            <h2 class="panel-title">Endgame &amp; Scenario</h2>
+            <span class="panel-subtitle">Tower Climb &amp; Reset</span>
+          </div>
+          <div class="action-btn-stack">
+            <button id="btnToggleEndgameArm" class="action-btn" onclick="simUI.sendAction({action:'toggle_endgame_arm'})">
+              <div class="action-btn-top">
+                <span class="action-btn-title">Endgame Tower Climb</span>
+                <span id="badgeEndgameArm" class="action-btn-badge">DISARMED</span>
+              </div>
+              <div id="descEndgameArm" class="action-btn-desc">
+                Disarmed: Click to arm Level 1 Tower climb for the Endgame period
+              </div>
+            </button>
+
+            <button class="action-btn" onclick="simUI.sendAction({action:'reset_scenario'})">
+              <div class="action-btn-top">
+                <span class="action-btn-title">Reset scenario</span>
+                <span class="action-btn-badge">Restore Field</span>
+              </div>
+              <div class="action-btn-desc">
+                Place robot at starting spot with 2 preloaded Fuel balls, 6 field balls, and cleared faults
+              </div>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Center column: 3D field viewport -->
+      <section class="field-column" aria-label="Simulated field viewport">
+        <!-- Top Field Bar: Scoreboard, Match Timer & Camera View Controls -->
+        <div class="field-top-bar">
+          <div class="scoreboard-compact">
+            <div class="score-pill blue">
+              <span>Blue Hub</span>
+              <span id="scoreBlueVal" class="score-val tabular">0</span>
+            </div>
+            <div class="match-clock-cluster">
+              <span id="matchPeriodLabel" class="match-period-lbl">TELEOP</span>
+              <span id="matchClockDigits" class="match-clock-digits tabular">140.0s</span>
+              <span id="hubShiftBadge" class="hub-shift-badge hub-active">Hub: ACTIVE</span>
+            </div>
+            <div class="score-pill red">
+              <span>Red Hub</span>
+              <span id="scoreRedVal" class="score-val tabular">0</span>
+            </div>
+          </div>
+
+          <div class="camera-controls-bar" role="group" aria-label="Camera view controls">
+            <span class="cam-label">View:</span>
+            <button id="camOverviewBtn" class="cam-btn active" onclick="simUI.setCameraMode('overview')" title="Stable 3D overview of the arena">
+              Overview
+            </button>
+            <button id="camFollowBtn" class="cam-btn" onclick="simUI.setCameraMode('chase')" title="Smooth 3D chase camera behind Robot 10070">
+              Follow robot
+            </button>
+            <button id="camTopBtn" class="cam-btn" onclick="simUI.setCameraMode('top')" title="Orthographic 2D overhead view">
+              Top view
+            </button>
+            <button class="cam-btn" onclick="simUI.resetCameraView()" title="Reset camera angle and zoom for current view">
+              Reset camera
+            </button>
+          </div>
+        </div>
+
+        <!-- 3D / 2D WebGL Canvas Stage -->
+        <div id="fieldViewportStage" class="field-viewport-stage">
+          <canvas id="viewportCanvas"></canvas>
+
+          <!-- Screen-Projected Field Landmark Labels -->
+          <div class="field-labels-layer" aria-hidden="true">
+            <div id="lblBlueHub" class="field-tag tag-blue">Blue Hub</div>
+            <div id="lblRedHub" class="field-tag tag-red">Red Hub</div>
+            <div id="lblBlueTower" class="field-tag tag-blue">Blue Tower (L1 Climb)</div>
+            <div id="lblRedTower" class="field-tag tag-red">Red Tower (L1 Climb)</div>
+          </div>
+
+          <!-- Disconnected Overlay -->
+          <div id="viewportOfflineCard" class="viewport-offline-card hidden">
+            <div class="viewport-offline-title">Connection Lost - Python Simulator Offline</div>
+            <p class="viewport-offline-body">
+              This page displays live state from <code>sim_server.py</code> when running locally.
+            </p>
+            <p class="viewport-offline-body" style="margin-bottom:4px;">
+              Start the simulator from your workspace terminal or double-click <code>run_sim.bat</code>:
+            </p>
+            <code class="cmd-snippet">.\GhostBots-Robot-Code\run_sim.bat</code>
+            <div style="margin-top:12px;">
+              <button class="toolbar-btn active" onclick="simUI.enableStandaloneEngine()">
+                Run Standalone Browser Engine (Phone / Portable Mode)
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Field Legend & Live Pose Readout -->
+        <div class="field-bottom-legend">
+          <div class="legend-items">
+            <span class="legend-item">
+              <span class="swatch" style="background:#1e3a8a; border:1px solid #93c5fd;"></span>
+              <span><strong>Robot 10070</strong> (Simplified Model: Green Front = Intake, Amber Rear = Shooter)</span>
+            </span>
+            <span class="legend-item">
+              <span class="swatch swatch-round" style="background:#facc15;"></span>
+              <span><strong>Yellow Fuel</strong></span>
+            </span>
+            <span class="legend-item">
+              <span class="swatch swatch-round" style="background:#4ade80; border:2px solid #166534;"></span>
+              <span><strong>Observed Target</strong> (±36° Simulated Camera)</span>
+            </span>
+            <span class="legend-item">
+              <span class="swatch" style="background:#2563eb;"></span>
+              <span><strong>Blue / Red</strong> Hubs &amp; Towers</span>
+            </span>
+            <span id="legendRouteItem" class="legend-item" style="display:none;">
+              <span class="swatch" style="background:#38bdf8;"></span>
+              <span><strong>Planned Route</strong> (Live NavGrid Path)</span>
+            </span>
+          </div>
+          <div id="legendPoseReadout" class="mono" style="color:#e2e8f0; font-size:13px;">
+            Robot Pose: (2.55 m, 4.03 m, 0°) • Speed: 0.00 m/s
+          </div>
+        </div>
+      </section>
+
+      <!-- Right column: live robot status -->
+      <section class="panel-column status-column" aria-label="Live robot status">
+        <!-- Hero Card: Current Task & Full Waiting/Stopped Reason -->
+        <div class="hero-status-card">
+          <div class="hero-kicker">What the Robot Is Doing</div>
+          <div id="heroCurrentTask" class="hero-task-value">
+            Ready for manual driving
+          </div>
+          <div id="heroReasonBox" class="hero-reason-box">
+            <div class="hero-reason-label">Status / Waiting or Stopped Reason</div>
+            <div id="heroReasonText" class="hero-reason-text">
+              Driver has manual control. Use W/A/S/D or choose an assisted action.
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Subsystem Status List -->
+        <div class="panel-card">
+          <div class="panel-header">
+            <h2 class="panel-title">Robot Status</h2>
+            <span class="panel-subtitle">Live Robot State</span>
+          </div>
+
+          <div class="status-row-list">
+            <!-- Control Owner -->
+            <div class="status-block">
+              <div class="status-block-top">
+                <span class="status-block-label">Current Control Owner</span>
+                <span class="source-tag">Supervisor</span>
+              </div>
+              <div id="statusOwnerVal" class="status-block-main">
+                Driver (Manual Control)
+              </div>
+              <div id="statusOwnerSub" class="status-block-sub">
+                Operating Mode: Teleop (Driver + Assist) • Alliance: Blue
+              </div>
+            </div>
+
+            <!-- What the Robot Sees (Vision) -->
+            <div class="status-block">
+              <div class="status-block-top">
+                <span class="status-block-label">What the Robot Sees</span>
+                <span id="visionSourceTag" class="source-tag tag-sim">Simulated Vision</span>
+              </div>
+              <div id="statusVisionMain" class="status-block-main">
+                No Fuel ball in ±36° front camera view
+              </div>
+              <div id="statusVisionSub" class="status-block-sub">
+                Hub status: ACTIVE • Field balls remaining: 6
+              </div>
+            </div>
+
+            <!-- Fuel Inventory -->
+            <div class="status-block">
+              <div class="status-block-top">
+                <span class="status-block-label">Fuel Inventory</span>
+                <span id="fuelSourceTag" class="source-tag tag-sim">Simulated</span>
+              </div>
+              <div id="statusFuelMain" class="status-block-main tabular">
+                2 balls in hopper
+              </div>
+              <div id="statusFuelSub" class="status-block-sub tabular">
+                Shots launched: 0 • Pickups confirmed: 0 • Source: SIMULATED_ONLY
+              </div>
+            </div>
+
+            <!-- Shooter Speed & Readiness -->
+            <div class="status-block">
+              <div class="status-block-top">
+                <span class="status-block-label">Shooter Speed &amp; Readiness</span>
+                <span id="shooterReadyTag" class="source-tag">Idle</span>
+              </div>
+              <div id="statusShooterMain" class="status-block-main tabular">
+                0 RPM - Shooter idle (Target 4000 RPM)
+              </div>
+              <div class="meter-track">
+                <div id="shooterRpmMeter" class="meter-fill"></div>
+              </div>
+              <div id="statusShooterSub" class="status-block-sub tabular">
+                Left: 0 RPM • Right: 0 RPM • Hub alignment error: 0.0°
+              </div>
+            </div>
+
+            <!-- Climber Position & Verification -->
+            <div class="status-block">
+              <div class="status-block-top">
+                <span class="status-block-label">Climber Position &amp; Verification</span>
+                <span id="climberStatusTag" class="source-tag">Stowed / Safe</span>
+              </div>
+              <div id="statusClimberMain" class="status-block-main tabular">
+                99.0° - Stowed / Idle
+              </div>
+              <div id="statusClimberSub" class="status-block-sub">
+                Potentiometer healthy • Motor command: 0%
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Engineering & diagnostics drawer -->
+  <div id="drawerBackdrop" class="drawer-backdrop hidden" onclick="simUI.setEngineeringDrawerOpen(false)"></div>
+  <aside id="engineeringDrawer" class="engineering-drawer hidden" tabindex="-1" aria-label="Engineering and diagnostics drawer">
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-title">Engineering &amp; Diagnostics</div>
+        <div style="font-size:13px; color:var(--text-muted);">
+          Telemetry, Fault Injection, Tuning &amp; Sim Info
+        </div>
+      </div>
+      <button id="btnCloseEngineeringDrawer" class="toolbar-btn" onclick="simUI.setEngineeringDrawerOpen(false)">Close (Esc)</button>
+    </div>
+
+    <div class="drawer-body">
+      <!-- Fault Injection Test Bench -->
+      <div class="panel-card">
+        <div class="panel-header">
+          <h3 class="panel-title">Fault Injection Test Bench</h3>
+          <span class="panel-subtitle">Verify Safety Gates</span>
+        </div>
+        <div class="fault-grid">
+          <button id="faultBtnCamera" class="fault-toggle-btn" onclick="simUI.sendAction({action:'toggle_fault', fault:'camera_lost'})">
+            <span>Camera Lost (Disable Simulated Vision)</span>
+            <span class="fault-state-lbl mono">OFF</span>
+          </button>
+          <button id="faultBtnBlocked" class="fault-toggle-btn" onclick="simUI.sendAction({action:'toggle_fault', fault:'route_blocked'})">
+            <span>Route Blocked (Obstacle Ahead)</span>
+            <span class="fault-state-lbl mono">OFF</span>
+          </button>
+          <button id="faultBtnShooter" class="fault-toggle-btn" onclick="simUI.sendAction({action:'toggle_fault', fault:'shooter_weak'})">
+            <span>Shooter Weak (Cap Flywheel &lt; Target RPM)</span>
+            <span class="fault-state-lbl mono">OFF</span>
+          </button>
+          <button id="faultBtnClimber" class="fault-toggle-btn" onclick="simUI.sendAction({action:'toggle_fault', fault:'climber_sensor'})">
+            <span>Climber Potentiometer Fault (0.0V)</span>
+            <span class="fault-state-lbl mono">OFF</span>
+          </button>
+          <button id="faultBtnClock" class="fault-toggle-btn" onclick="simUI.sendAction({action:'toggle_fault', fault:'unavailable_time'})">
+            <span>Match Clock Unavailable (-1.0s)</span>
+            <span class="fault-state-lbl mono">OFF</span>
+          </button>
+          <button id="faultBtnLoop" class="fault-toggle-btn" onclick="simUI.sendAction({action:'toggle_fault', fault:'loop_stall'})">
+            <span>Freeze 50 Hz Control Loop (Watchdog Test)</span>
+            <span class="fault-state-lbl mono">OFF</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Live Python Tuning & Alliance / Test Mode -->
+      <div class="panel-card">
+        <div class="panel-header">
+          <h3 class="panel-title">Live Tuning &amp; Configuration</h3>
+          <span class="panel-subtitle">Session-Validated</span>
+        </div>
+        <div class="tuning-row">
+          <div class="tuning-label-row">
+            <span>Target Shooter Speed</span>
+            <span id="lblTuneRpm" class="mono">4000 RPM</span>
+          </div>
+          <input id="sliderTargetRpm" type="range" min="2500" max="5200" step="100" value="4000"
+            oninput="simUI.onTuneRpmInput(this.value)" />
+        </div>
+        <div class="tuning-row">
+          <div class="tuning-label-row">
+            <span>Max Drive Speed Multiplier</span>
+            <span id="lblTuneSpeed" class="mono">100%</span>
+          </div>
+          <input id="sliderMaxSpeed" type="range" min="25" max="100" step="5" value="100"
+            oninput="simUI.onTuneSpeedInput(this.value)" />
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:12px; padding-top:10px; border-top:1px solid var(--bg-surface-muted);">
+          <span style="font-size:14px; font-weight:600;">Alliance &amp; Test Mode:</span>
+          <div style="display:flex; gap:6px;">
+            <button id="btnAllianceBlue" class="toolbar-btn active" onclick="simUI.sendAction({action:'set_alliance', alliance:'blue'})">Blue</button>
+            <button id="btnAllianceRed" class="toolbar-btn" onclick="simUI.sendAction({action:'set_alliance', alliance:'red'})">Red</button>
+            <button id="modeTestBtn" class="toolbar-btn" onclick="simUI.sendAction({action:'set_mode', mode:'test'})">Test Mode</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Detailed Telemetry & Lifecycle Counters -->
+      <div class="panel-card">
+        <div class="panel-header">
+          <h3 class="panel-title">Detailed Telemetry &amp; Latencies</h3>
+          <span class="panel-subtitle">50 Hz Physics</span>
+        </div>
+        <table class="diag-table">
+          <tbody>
+            <tr>
+              <td>True Physics Pose</td>
+              <td id="diagTruePose" class="mono">(2.550 m, 4.030 m, 0.0°)</td>
+            </tr>
+            <tr>
+              <td>Odometry Estimate</td>
+              <td id="diagEstPose" class="mono">(2.550 m, 4.030 m, 0.0°)</td>
+            </tr>
+            <tr>
+              <td>Pose Estimate Health</td>
+              <td id="diagPoseHealthy" class="mono">Healthy</td>
+            </tr>
+            <tr>
+              <td>Chassis Velocity</td>
+              <td id="diagVelocity" class="mono">0.00 m/s | 0.0 °/s</td>
+            </tr>
+            <tr>
+              <td>Bumper OBB Contact</td>
+              <td id="diagCollision" class="mono">Clear (0 hits)</td>
+            </tr>
+            <tr>
+              <td>Motor Safety Watchdog</td>
+              <td id="diagWatchdog" class="mono">Fed (Healthy)</td>
+            </tr>
+            <tr>
+              <td>Last Action Outcome</td>
+              <td id="diagLastOutcome" class="mono">NONE</td>
+            </tr>
+            <tr>
+              <td>Control Latencies</td>
+              <td id="diagLatencies" class="mono">Takeover: 0 ms | Cancel: 0 ms</td>
+            </tr>
+            <tr>
+              <td>Control Loop Step</td>
+              <td id="diagLoopStats" class="mono">Step #0 | Age: 0 ms</td>
+            </tr>
+            <tr>
+              <td>Lifecycle Tick Counts</td>
+              <td id="diagLifecycleCounts" class="mono">Teleop: 0 | Auto: 0</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- About notes -->
+      <div class="panel-card">
+        <div class="panel-header">
+          <h3 class="panel-title">About GhostBots 10070 Simulator</h3>
+          <span class="panel-subtitle">Team 10070</span>
+        </div>
+        <div style="font-size:14px; color:var(--text-secondary); display:flex; flex-direction:column; gap:8px;">
+          <p>
+            <strong>Python Sim Backend:</strong> Robot motion, 2D bumper collision checks (<code>0.6864 m</code> swept clearance), Fuel ball tracking, shooter spin-up (<code>4000 RPM</code> + <code>0.15 s</code> dwell), and mission states run inside <code>MyRobot</code> / <code>sim_server.py</code> at <code>50 Hz</code> (20s Auto + 140s Teleop, last 30s Endgame).
+          </p>
+          <p>
+            <strong>Robot Model:</strong> Simplified <code>0.90 m x 0.90 m</code> bumper box with green front intake, amber rear shooter, and climber arm.
+          </p>
+          <p>
+            <strong>Hardware Note:</strong> Vision (<code>±36°</code> FOV) and hopper count here are simulated. Verify CAN IDs, drive characterization, camera mount geometry, and hopper sensor timing on the real robot before running auto routines on hardware.
+          </p>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <script src="static/vendor/three.min.js"></script>
+  <script src="static/standalone_sim_engine.js"></script>
+  <script src="static/sim_dashboard.js"></script>
+</body>
+</html>
