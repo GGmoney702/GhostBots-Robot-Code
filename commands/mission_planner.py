@@ -28,7 +28,7 @@ class NavGridPlanner:
         / "pathplanner"
         / "navgrid.json"
     )
-    DEFAULT_CLEARANCE_M = DriveConstants.BUMPER_CLEARANCE_METERS  # 0.6364m half-diagonal + 0.05m margin = 0.6864m
+    DEFAULT_CLEARANCE_M = DriveConstants.BUMPER_CLEARANCE_METERS  # 0.6107m half-diagonal + 0.05m margin = 0.6607m
     SEGMENT_SAMPLE_STEP_M = 0.02
     ROTATION_SAMPLE_STEP_DEG = 1.0
 
@@ -125,7 +125,7 @@ class NavGridPlanner:
         half_width_m: float = DriveConstants.BUMPER_HALF_WIDTH_METERS,
     ) -> List[Tuple[float, float]]:
         """
-        Return the 4 world-frame corners of the oriented 0.90m x 0.90m bumper footprint
+        Return the 4 world-frame corners of the oriented 34 in x 34 in (0.8636 m) bumper footprint
         at (x, y, heading_deg).
         """
         rad = math.radians(float(heading_deg))
@@ -819,7 +819,7 @@ class CollectObservedBallCommand(commands2.Command):
         )
 
         # Check whether advancing toward the ball would violate oriented bumper clearance
-        # or coast the robot out of the conservative 0.6864 m NavGrid planning envelope.
+        # or coast the robot out of the NavGrid planning envelope.
         bumper_lookahead_hit = (
             NavGridPlanner.is_map_available()
             and target.distance_m > 0.60
@@ -831,7 +831,7 @@ class CollectObservedBallCommand(commands2.Command):
         target_ray_rad = heading_rad + math.radians(target.bearing_deg)
         envelope_lookahead_hit = False
         if currently_swept_clear and needed_travel_m > 0.02:
-            # 1. Verify the straight-line segment to the pickup stand-off pose stays inside the 0.6864 m envelope
+            # 1. Verify the straight-line segment to the pickup stand-off pose stays inside the safe envelope
             standoff_d = max(0.08, needed_travel_m)
             tx = pose.X() + standoff_d * math.cos(target_ray_rad)
             ty = pose.Y() + standoff_d * math.sin(target_ray_rad)

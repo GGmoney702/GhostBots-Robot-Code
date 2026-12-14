@@ -100,6 +100,43 @@ class CameraSubsystem(commands2.Subsystem):
             and self._hw_fuel_producer is None,
         }
 
+    @staticmethod
+    def estimate_ground_ball_distance_m(
+        pixel_y: float,
+        frame_height: int,
+        camera_height_m: float,
+        camera_pitch_deg: float,
+        vfov_deg: float = 42.0,
+        ball_radius_m: float = 0.135,
+    ) -> Optional[float]:
+        """
+        Estimate floor distance to a Fuel ball center once camera height and pitch
+        have been physically measured. Positive camera_pitch_deg means tilted upward.
+        Returns None if the ray does not intersect the ball plane below the camera.
+        """
+        if (
+            frame_height <= 0
+            or not all(
+                math.isfinite(v)
+                for v in (pixel_y, camera_height_m, camera_pitch_deg, vfov_deg, ball_radius_m)
+            )
+            or vfov_deg <= 1.0
+            or camera_height_m <= ball_radius_m
+        ):
+            return None
+
+        half_h = frame_height / 2.0
+        norm_y = (pixel_y - half_h) / half_h
+        ray_below_center = math.atan(norm_y * math.tan(math.radians(vfov_deg / 2.0)))
+        down_angle = math.radians(-camera_pitch_deg) + ray_below_center
+        if down_angle <= math.radians(1.0) or down_angle >= math.radians(88.0):
+            return None
+
+        dist = (camera_height_m - ball_radius_m) / math.tan(down_angle)
+        if not math.isfinite(dist) or dist < 0.10 or dist > 12.0:
+            return None
+        return round(dist, 3)
+
     def register_hardware_vision_producers(
         self,
         tag_producer: Optional[Callable[[], Optional[VisionUpdate]]] = None,

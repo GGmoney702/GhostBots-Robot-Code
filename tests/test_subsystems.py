@@ -1311,21 +1311,22 @@ def test_oriented_and_swept_bumper_footprint_collision_rejection(
         drive = robot.container.drive_subsystem
         supervisor = robot.container.supervisor
 
+        half_extent = DriveConstants.ROBOT_WIDTH_METERS / 2.0
         assert math.isclose(
             DriveConstants.BUMPER_HALF_DIAGONAL_METERS,
-            math.hypot(0.45, 0.45),
+            math.hypot(half_extent, half_extent),
             rel_tol=1e-5,
         )
         assert math.isclose(
             DriveConstants.BUMPER_CLEARANCE_METERS,
-            math.hypot(0.45, 0.45) + 0.05,
+            math.hypot(half_extent, half_extent) + 0.05,
             rel_tol=1e-5,
         )
 
         # At (3.60, 2.10, 0 deg), axis-aligned bumper is outside cell (9, 12) [3.60..3.90] x [2.70..3.00],
-        # but rotating to 29.28 deg or 45 deg puts the front-left corner inside blocked cell (9, 12)!
+        # but rotating to 45 deg puts the front-left corner inside blocked cell (9, 12).
         assert NavGridPlanner.does_oriented_bumper_collide(3.60, 2.10, 0.0, margin_m=0.0) is False
-        assert NavGridPlanner.does_oriented_bumper_collide(3.60, 2.10, 29.28, margin_m=0.0) is True
+        assert NavGridPlanner.does_oriented_bumper_collide(3.60, 2.10, 40.0, margin_m=0.0) is True
         assert NavGridPlanner.does_oriented_bumper_collide(3.60, 2.10, 45.0, margin_m=0.0) is True
         assert NavGridPlanner.is_rotation_sweep_clear(3.60, 2.10, 0.0, 45.0, margin_m=0.0) is False
         assert NavGridPlanner.is_footprint_clear(3.60, 2.10) is False
@@ -2542,9 +2543,9 @@ def test_sim_environment_ball_collision_physics_and_autoplay(
 
         true_pose = drive.get_true_sim_pose()
         est_pose = drive.get_pose()
-        # Robot half-length is 0.45m; Hub West face is at x = 3.80m -> center X stops at ~3.35m
-        assert 3.33 <= true_pose.X() <= 3.36
-        assert 3.33 <= est_pose.X() <= 3.36
+        # Robot half-length is 0.4318m (34 in bumpers); Hub West face is at x = 3.80m -> center X stops at ~3.368m
+        assert 3.35 <= true_pose.X() <= 3.385
+        assert 3.35 <= est_pose.X() <= 3.385
         assert drive.is_colliding is True
         assert drive.collision_count > before_collisions
 
@@ -2565,9 +2566,9 @@ def test_sim_environment_ball_collision_physics_and_autoplay(
 
         true_pose_wall = drive.get_true_sim_pose()
         est_pose_wall = drive.get_pose()
-        # West field wall is at x=0.00m + 0.45m half-bumper = 0.45m minimum center X
-        assert 0.449 <= true_pose_wall.X() <= 0.46
-        assert est_pose_wall.X() >= 0.44
+        # West field wall is at x=0.00m + 0.4318m half-bumper = ~0.432m minimum center X
+        assert 0.430 <= true_pose_wall.X() <= 0.448
+        assert est_pose_wall.X() >= 0.425
         assert drive.is_colliding is True
 
         # 3. Bumper-to-ball collision impulse when intake is OFF
@@ -2977,7 +2978,7 @@ def test_bumper_clearance_and_rotation_sweep(
         drive.reset_pose(start_pose)
         drive.collision_count = 0
 
-        # Starting oriented bumper is clear, but full 0.6864m swept envelope is not
+        # Starting oriented bumper is clear, but full swept envelope is not
         assert not NavGridPlanner.does_oriented_bumper_collide(3.00, 1.05, 0.0)
         assert not NavGridPlanner.is_footprint_clear(
             3.00, 1.05, clearance_m=NavGridPlanner.DEFAULT_CLEARANCE_M

@@ -1950,9 +1950,9 @@
     bumperSideMat,
   ];
 
-  // Physical 0.90m x 0.90m bumper perimeter
+  // Physical 34 in x 34 in (0.8636 m) bumper perimeter
   const bumperMesh = new THREE.Mesh(
-    new THREE.BoxGeometry(0.9, 0.16, 0.9),
+    new THREE.BoxGeometry(0.8636, 0.16, 0.8636),
     bumperMaterials
   );
   bumperMesh.position.y = 0.09;
@@ -2058,7 +2058,7 @@
 
   // Odometry Pose Estimate Outline (Subtle wireframe box)
   const estGhost = new THREE.Mesh(
-    new THREE.BoxGeometry(0.91, 0.3, 0.91),
+    new THREE.BoxGeometry(0.8736, 0.3, 0.8736),
     new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
       wireframe: true,

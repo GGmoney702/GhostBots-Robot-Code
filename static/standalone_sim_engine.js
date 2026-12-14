@@ -4,8 +4,8 @@
 
   const FIELD_L = 16.54;
   const FIELD_W = 8.05;
-  const HALF_BUMPER = 0.45;
-  const SWEPT_RADIUS = 0.6864;
+  const HALF_BUMPER = 0.4318;
+  const SWEPT_RADIUS = 0.6607;
 
   // Matches FieldConstants.PHYSICAL_FIELD_OBSTACLES in constants.py
   const OBSTACLES = [

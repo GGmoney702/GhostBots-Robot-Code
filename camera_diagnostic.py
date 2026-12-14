@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from cscore_camera_worker import (
     DEFAULT_DIAGNOSTIC_HTTP_PORT,
     DEFAULT_MJPEG_PORT,
+    DEFAULT_OVERLAY_PORT,
     DEFAULT_STALE_TIMEOUT_S,
     DEFAULT_STREAM_FPS,
     DEFAULT_STREAM_HEIGHT,
@@ -81,9 +82,14 @@ def format_live_status_line(snap: Dict[str, Any]) -> str:
     fps = snap.get("actual_fps", 0.0)
     msg = snap.get("status_message", "")
     age_str = f"{age_ms:.0f}ms" if isinstance(age_ms, (int, float)) else "N/A"
+    det = snap.get("ball_detection") or {}
+    if det.get("detected") and det.get("bearing_deg") is not None:
+        ball_str = f" | ball={det['bearing_deg']:+.1f}deg ({det.get('area_pct', 0.0):.1f}%)"
+    else:
+        ball_str = ""
     return (
         f"[{status}] cam='{cam_name}' ({dev_path}) | frames={frames} "
-        f"| age={age_str} | fps={fps:.1f} | {msg}"
+        f"| age={age_str} | fps={fps:.1f}{ball_str} | {msg}"
     )
 
 
@@ -97,15 +103,14 @@ def build_worker_command(
     height: int = DEFAULT_STREAM_HEIGHT,
     fps: int = DEFAULT_STREAM_FPS,
     mjpeg_port: int = DEFAULT_MJPEG_PORT,
+    overlay_port: int = DEFAULT_OVERLAY_PORT,
     status_port: int = DEFAULT_DIAGNOSTIC_HTTP_PORT,
     stale_timeout: float = DEFAULT_STALE_TIMEOUT_S,
+    rotate_180: bool = False,
     status_file: Optional[Path] = None,
     duration: Optional[float] = None,
 ) -> List[str]:
-    """
-    Build the command line used to spawn the camera capture/streaming worker
-    in a separate child process.
-    """
+    """Build the command line used to spawn the camera worker child process."""
     has_custom_flags = any(
         [
             device is not None,
@@ -114,8 +119,10 @@ def build_worker_command(
             height != DEFAULT_STREAM_HEIGHT,
             fps != DEFAULT_STREAM_FPS,
             mjpeg_port != DEFAULT_MJPEG_PORT,
+            overlay_port != DEFAULT_OVERLAY_PORT,
             status_port != DEFAULT_DIAGNOSTIC_HTTP_PORT,
             abs(stale_timeout - DEFAULT_STALE_TIMEOUT_S) > 1e-6,
+            rotate_180,
             duration is not None,
         ]
     )
@@ -133,11 +140,15 @@ def build_worker_command(
         str(int(fps)),
         "--mjpeg-port",
         str(int(mjpeg_port)),
+        "--overlay-port",
+        str(int(overlay_port)),
         "--status-port",
         str(int(status_port)),
         "--stale-timeout",
         str(float(stale_timeout)),
     ]
+    if rotate_180:
+        cmd.append("--rotate180")
     if device is not None:
         cmd.extend(["--device", str(int(device))])
     if path is not None:
@@ -158,16 +169,15 @@ def launch_camera_worker_process(
     height: int = DEFAULT_STREAM_HEIGHT,
     fps: int = DEFAULT_STREAM_FPS,
     mjpeg_port: int = DEFAULT_MJPEG_PORT,
+    overlay_port: int = DEFAULT_OVERLAY_PORT,
     status_port: int = DEFAULT_DIAGNOSTIC_HTTP_PORT,
     stale_timeout: float = DEFAULT_STALE_TIMEOUT_S,
+    rotate_180: bool = False,
     status_file: Optional[Path] = None,
     duration: Optional[float] = None,
     use_cscore_module_runner: bool = True,
 ) -> subprocess.Popen:
-    """
-    Spawn `cscore_camera_worker.py` in a separate child process with a stdin
-    lifetime pipe so the child process automatically exits if the parent stops.
-    """
+    """Spawn cscore_camera_worker.py in a separate child process with a stdin pipe."""
     script_path = worker_script or (
         Path(__file__).resolve().parent / "cscore_camera_worker.py"
     )
@@ -180,8 +190,10 @@ def launch_camera_worker_process(
         height=height,
         fps=fps,
         mjpeg_port=mjpeg_port,
+        overlay_port=overlay_port,
         status_port=status_port,
         stale_timeout=stale_timeout,
+        rotate_180=rotate_180,
         status_file=status_file,
         duration=duration,
     )
@@ -218,13 +230,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--mjpeg-port",
         type=int,
         default=DEFAULT_MJPEG_PORT,
-        help="MJPEG video server port (default: 1181)",
+        help="Raw MJPEG video server port (default: 1181)",
+    )
+    parser.add_argument(
+        "--overlay-port",
+        type=int,
+        default=DEFAULT_OVERLAY_PORT,
+        help="Ball tracking overlay MJPEG port (default: 1182)",
     )
     parser.add_argument(
         "--status-port",
         type=int,
         default=DEFAULT_DIAGNOSTIC_HTTP_PORT,
         help="Diagnostic web dashboard port (default: 5805)",
+    )
+    parser.add_argument(
+        "--rotate180",
+        action="store_true",
+        help="Flip camera image 180 degrees if mounted upside down",
     )
     parser.add_argument(
         "--stale-timeout",
@@ -252,10 +275,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     status_file = Path(tempfile.gettempdir()) / f"ghostbots_cam_diag_{os.getpid()}.json"
     print(
         "\nStarting separate cscore camera worker process...\n"
-        f"  * Diagnostic Web Page (Video + Freshness): http://roborio-10070-frc.local:{args.status_port}/\n"
+        f"  * Diagnostic Web Page (Video + Tracking) : http://roborio-10070-frc.local:{args.status_port}/\n"
         f"                                             http://172.22.11.2:{args.status_port}/ (USB)\n"
         f"                                             http://10.100.70.2:{args.status_port}/ (Radio)\n"
-        f"  * Raw MJPEG Stream (Shuffleboard / Web)  : http://roborio-10070-frc.local:{args.mjpeg_port}/?action=stream\n"
+        f"  * Tracking Overlay MJPEG Stream          : http://roborio-10070-frc.local:{args.overlay_port}/?action=stream\n"
+        f"  * Raw C270 MJPEG Stream (Shuffleboard)   : http://roborio-10070-frc.local:{args.mjpeg_port}/?action=stream\n"
         "Press Ctrl+C to stop the camera diagnostic.\n",
         flush=True,
     )
@@ -267,8 +291,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         height=args.height,
         fps=args.fps,
         mjpeg_port=args.mjpeg_port,
+        overlay_port=args.overlay_port,
         status_port=args.status_port,
         stale_timeout=args.stale_timeout,
+        rotate_180=args.rotate180,
         status_file=status_file,
         duration=args.duration,
     )

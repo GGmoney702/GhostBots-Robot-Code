@@ -17,20 +17,20 @@ class DriveConstants:
 
     DRIVE_MOTOR_CURRENT_LIMIT = 60
 
-    # Chassis dimensions (matches deploy/pathplanner/settings.json)
-    ROBOT_WIDTH_METERS = 0.90
-    ROBOT_LENGTH_METERS = 0.90
-    BUMPER_HALF_LENGTH_METERS = ROBOT_LENGTH_METERS / 2.0  # 0.45 m
-    BUMPER_HALF_WIDTH_METERS = ROBOT_WIDTH_METERS / 2.0  # 0.45 m
-    BUMPER_HALF_EXTENT_METERS = BUMPER_HALF_WIDTH_METERS  # 0.45 m
+    # Chassis dimensions with bumpers (34 in x 34 in; matches deploy/pathplanner/settings.json)
+    ROBOT_WIDTH_METERS = inchesToMeters(34.0)   # 0.8636 m
+    ROBOT_LENGTH_METERS = inchesToMeters(34.0)  # 0.8636 m
+    BUMPER_HALF_LENGTH_METERS = ROBOT_LENGTH_METERS / 2.0  # 0.4318 m
+    BUMPER_HALF_WIDTH_METERS = ROBOT_WIDTH_METERS / 2.0    # 0.4318 m
+    BUMPER_HALF_EXTENT_METERS = BUMPER_HALF_WIDTH_METERS   # 0.4318 m
     BUMPER_HALF_DIAGONAL_METERS = math.hypot(
         BUMPER_HALF_LENGTH_METERS, BUMPER_HALF_WIDTH_METERS
-    )  # ~0.636396 m (covers all orientations of the 0.90 m x 0.90 m square bumper)
-    NAVIGATION_CLEARANCE_MARGIN_METERS = 0.05  # Explicit 5 cm clearance margin beyond bumper corner
+    )  # ~0.61066 m (covers all orientations of the 34 in x 34 in square bumper)
+    NAVIGATION_CLEARANCE_MARGIN_METERS = 0.05  # 5 cm margin past bumper corner
     BUMPER_SAFETY_MARGIN_METERS = NAVIGATION_CLEARANCE_MARGIN_METERS
     BUMPER_CLEARANCE_METERS = (
         BUMPER_HALF_DIAGONAL_METERS + NAVIGATION_CLEARANCE_MARGIN_METERS
-    )  # ~0.686396 m orientation-independent clearance envelope
+    )  # ~0.66066 m orientation-independent clearance envelope
 
     WHEEL_DIAMETER_METERS = inchesToMeters(6.0)  # 0.1524 m
     WHEEL_RADIUS_METERS = WHEEL_DIAMETER_METERS / 2.0  # 0.0762 m

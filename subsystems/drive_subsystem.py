@@ -667,7 +667,7 @@ class DriveSubsystem(commands2.Subsystem):
     @classmethod
     def _does_pose_collide_with_environment(cls, x: float, y: float, deg: float) -> bool:
         """
-        Check whether the robot's physical 0.90m x 0.90m oriented bumper collides
+        Check whether the robot's physical 34 in x 34 in (0.8636 m) oriented bumper collides
         with the 4 field perimeter walls or any physical 3D field obstacle (Blue/Red
         Hubs, Blue/Red Towers, and the 4 field guard rails).
         """

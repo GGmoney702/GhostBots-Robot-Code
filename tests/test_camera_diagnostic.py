@@ -3,11 +3,13 @@
 import ast
 from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
 import sys
 from typing import List
 
 from ntcore import NetworkTableInstance
+import numpy as np
 
 import camera_diagnostic
 import cscore_camera_worker
@@ -17,6 +19,9 @@ from cscore_camera_worker import (
     LOGITECH_C270_PRODUCT_ID,
     LOGITECH_VENDOR_ID,
     SIMULATED_VISION_SOURCE,
+    YellowBallDetection,
+    annotate_diagnostic_frame,
+    detect_yellow_fuel_ball,
     identify_usb_cameras,
     publish_snapshot_to_networktables,
     render_diagnostic_html,
@@ -306,3 +311,110 @@ def test_real_vs_simulated_vision_explicitly_distinguished() -> None:
     assert meta["mount_geometry_measured"] is False
     assert meta["distance_estimation_calibrated"] is False
     assert meta["active_vision_mode"] == SIMULATED_VISION_SOURCE
+
+
+def _make_frame_with_yellow_circle(
+    cx: int, cy: int, radius: int, width: int = 320, height: int = 240
+) -> np.ndarray:
+    frame = np.full((height, width, 3), 35, dtype=np.uint8)
+    yy, xx = np.ogrid[:height, :width]
+    circle = (xx - cx) ** 2 + (yy - cy) ** 2 <= radius ** 2
+    # Bright yellow in BGR: (B=20, G=220, R=245)
+    frame[circle] = (20, 220, 245)
+    return frame
+
+
+def test_yellow_fuel_ball_detector_and_overlay() -> None:
+    """Verify pure-NumPy yellow ball tracking, bearing sign, noise rejection, and overlay."""
+    # Empty dark frame -> not detected
+    blank = np.full((240, 320, 3), 30, dtype=np.uint8)
+    det_blank = detect_yellow_fuel_ball(blank)
+    assert det_blank.detected is False
+    assert det_blank.bearing_deg is None
+
+    # Ball on the left side -> positive bearing (+CCW)
+    left_frame = _make_frame_with_yellow_circle(cx=80, cy=140, radius=24)
+    det_left = detect_yellow_fuel_ball(left_frame)
+    assert det_left.detected is True
+    assert det_left.center_x is not None and abs(det_left.center_x - 80) <= 6
+    assert det_left.center_y is not None and abs(det_left.center_y - 140) <= 6
+    assert det_left.bearing_deg is not None and det_left.bearing_deg > 10.0
+    assert det_left.distance_m is None
+
+    # Ball on the right side -> negative bearing (-CW)
+    right_frame = _make_frame_with_yellow_circle(cx=240, cy=140, radius=24)
+    det_right = detect_yellow_fuel_ball(right_frame)
+    assert det_right.detected is True
+    assert det_right.bearing_deg is not None and det_right.bearing_deg < -10.0
+
+    # Ball centered -> bearing near 0 deg
+    center_frame = _make_frame_with_yellow_circle(cx=160, cy=120, radius=24)
+    det_center = detect_yellow_fuel_ball(center_frame)
+    assert det_center.detected is True
+    assert det_center.bearing_deg is not None and abs(det_center.bearing_deg) <= 2.0
+
+    # Thin yellow horizontal tape strip should be rejected by aspect ratio check
+    tape_frame = np.full((240, 320, 3), 30, dtype=np.uint8)
+    tape_frame[100:108, 20:300] = (20, 220, 245)
+    assert detect_yellow_fuel_ball(tape_frame).detected is False
+
+    # Overlay drawing should modify bounding-box border pixels to bright green
+    annotated = annotate_diagnostic_frame(center_frame, det_center)
+    assert annotated.shape == center_frame.shape
+    assert det_center.bbox is not None
+    x1, y1, _, _ = det_center.bbox
+    assert tuple(annotated[y1, x1].tolist()) == (40, 235, 60)
+
+    # NetworkTables publishes ball detection fields when fresh
+    monitor = CameraDiagnosticMonitor()
+    c270 = identify_usb_cameras(
+        enumerator=lambda: [
+            _FakeUsbCameraInfo(
+                dev=0,
+                path="/dev/video0",
+                name="Logitech C270",
+                vendorId=LOGITECH_VENDOR_ID,
+                productId=LOGITECH_C270_PRODUCT_ID,
+            )
+        ]
+    )[0]
+    snap = monitor.update(
+        now_s=5.0,
+        enumerated_cameras=[c270],
+        selected_camera=c270,
+        is_connected=True,
+        last_frame_time_us=500_000,
+        ball_detection=det_left,
+        image_rotated_180=True,
+    )
+    nt_inst = NetworkTableInstance.getDefault()
+    publish_snapshot_to_networktables(snap, nt_inst=nt_inst)
+    tbl = nt_inst.getTable("CameraDiagnostic")
+    assert tbl.getBoolean("BallDetected", False) is True
+    assert tbl.getNumber("BallBearingDeg", 0.0) > 10.0
+    assert tbl.getBoolean("ImageRotated180", False) is True
+
+
+def test_ground_ball_distance_geometry_helper() -> None:
+    """Verify pinhole ground-distance math once physical mount height and pitch are supplied."""
+    # Camera 0.435 m high (0.30 m above ball center at 0.135 m), pitched -15 deg downward,
+    # ball at vertical image center -> distance = 0.30 / tan(15 deg) = ~1.120 m
+    dist = CameraSubsystem.estimate_ground_ball_distance_m(
+        pixel_y=120.0,
+        frame_height=240,
+        camera_height_m=0.435,
+        camera_pitch_deg=-15.0,
+        vfov_deg=42.0,
+        ball_radius_m=0.135,
+    )
+    assert dist is not None
+    assert math.isclose(dist, 0.30 / math.tan(math.radians(15.0)), rel_tol=1e-2)
+
+    # Ball above the horizon (camera tilted up 20 deg, ball at top of frame) -> None
+    above = CameraSubsystem.estimate_ground_ball_distance_m(
+        pixel_y=10.0,
+        frame_height=240,
+        camera_height_m=0.435,
+        camera_pitch_deg=20.0,
+    )
+    assert above is None

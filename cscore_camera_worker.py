@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 """
 Separate-process cscore worker for the Logitech C270 USB camera diagnostic.
-Captures frames, serves an MJPEG stream on port 1181, and exposes connection
-and frame-freshness status on port 5805 and NetworkTables without touching
+Captures frames, serves the raw MJPEG stream on port 1181 and a yellow Fuel
+ball tracking overlay stream on port 1182, and exposes connection, freshness,
+and ball bearing telemetry on port 5805 and NetworkTables without touching
 any motor controllers or robot subsystems.
 """
 
 import argparse
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import parse_qs, urlparse
 
 import cscore
 from ntcore import NetworkTableInstance
@@ -32,19 +36,22 @@ logger = logging.getLogger("cscore_camera_worker")
 LOGITECH_VENDOR_ID = 0x046D
 LOGITECH_C270_PRODUCT_ID = 0x0825
 
-# Explicit source tags keeping hardware diagnostic data distinct from simulation
+# Source tags keeping hardware camera diagnostic data separate from simulation
 HARDWARE_DIAGNOSTIC_SOURCE = "HARDWARE_C270_DIAGNOSTIC"
 SIMULATED_VISION_SOURCE = "SIMULATED_ONLY"
 
-# Default streaming and freshness parameters suitable for roboRIO 2.0 USB 2.0 bus
+# Default stream and freshness settings for roboRIO 2.0 USB 2.0
 DEFAULT_CAMERA_NAME = "Logitech_C270_Diagnostic"
 DEFAULT_STREAM_WIDTH = 320
 DEFAULT_STREAM_HEIGHT = 240
 DEFAULT_STREAM_FPS = 15
 DEFAULT_MJPEG_PORT = 1181
+DEFAULT_OVERLAY_PORT = 1182
 DEFAULT_DIAGNOSTIC_HTTP_PORT = 5805
 DEFAULT_STALE_TIMEOUT_S = 1.0
 DEFAULT_STARTUP_GRACE_S = 2.0
+DEFAULT_C270_HFOV_DEG = 55.0
+DEFAULT_C270_VFOV_DEG = 42.0
 DEFAULT_STATUS_FILE = Path(
     os.environ.get(
         "GHOSTBOTS_CAMERA_DIAG_STATUS_FILE",
@@ -55,7 +62,7 @@ DEFAULT_STATUS_FILE = Path(
 
 @dataclass(frozen=True)
 class UsbCameraCandidate:
-    """Normalized metadata for a USB camera discovered via cscore.UsbCamera.enumerateUsbCameras()."""
+    """Metadata for a USB camera returned by cscore.UsbCamera.enumerateUsbCameras()."""
 
     dev: int
     path: str
@@ -78,12 +85,42 @@ class UsbCameraCandidate:
         return data
 
 
+@dataclass
+class YellowThresholdConfig:
+    """HSV thresholds (OpenCV scale: H 0..180, S 0..255, V 0..255) for yellow Fuel balls."""
+
+    h_min: int = 16
+    h_max: int = 38
+    s_min: int = 95
+    v_min: int = 85
+    min_area_pct: float = 0.25
+    max_aspect_ratio: float = 3.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class YellowBallDetection:
+    """Single-frame yellow Fuel ball detection result (bearing only; distance disabled until calibrated)."""
+
+    detected: bool = False
+    center_x: Optional[int] = None
+    center_y: Optional[int] = None
+    bbox: Optional[Tuple[int, int, int, int]] = None  # (x1, y1, x2, y2)
+    area_px: int = 0
+    area_pct: float = 0.0
+    bearing_deg: Optional[float] = None  # +CCW (left of center), -CW (right of center)
+    confidence: float = 0.0
+    distance_m: Optional[float] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
 @dataclass(frozen=True)
 class CameraDiagnosticSnapshot:
-    """
-    Immutable status snapshot of the USB camera hardware diagnostic.
-    Explicitly distinguishes hardware diagnostic status from simulated vision.
-    """
+    """Snapshot of USB camera connection, frame freshness, and yellow ball tracking."""
 
     source: str
     status: str  # "CONNECTED_FRESH" | "STALE_VIDEO" | "WAITING_FIRST_FRAME" | "DISCONNECTED_MISSING"
@@ -112,6 +149,15 @@ class CameraDiagnosticSnapshot:
     diagnostic_http_port: int
     stream_urls: List[str]
     dashboard_urls: List[str]
+    overlay_stream_port: int = DEFAULT_OVERLAY_PORT
+    overlay_stream_urls: List[str] = field(default_factory=list)
+    image_rotated_180: bool = False
+    ball_detection: Dict[str, Any] = field(
+        default_factory=lambda: YellowBallDetection().to_dict()
+    )
+    yellow_thresholds: Dict[str, Any] = field(
+        default_factory=lambda: YellowThresholdConfig().to_dict()
+    )
     mount_calibration_status: str = (
         "UNMEASURED (Mounted low behind front metal plate; exact height, pitch angle, "
         "and robot-relative offset not yet measured - distance estimation disabled)"
@@ -130,7 +176,7 @@ def is_c270_camera_info(
     product_id: int,
     other_paths: Sequence[str] = (),
 ) -> bool:
-    """Is c270 camera info."""
+    """Return True if the USB camera info matches a Logitech C270."""
     if int(vendor_id) == LOGITECH_VENDOR_ID and int(product_id) == LOGITECH_C270_PRODUCT_ID:
         return True
     haystack = " ".join([name or "", path or "", *list(other_paths or ())]).lower()
@@ -146,7 +192,7 @@ def is_logitech_camera_info(
     product_id: int,
     other_paths: Sequence[str] = (),
 ) -> bool:
-    """Return True if the USB camera metadata matches any Logitech webcam (VID 0x046d)."""
+    """Return True if the USB camera info matches any Logitech webcam."""
     if is_c270_camera_info(name, path, vendor_id, product_id, other_paths):
         return True
     if int(vendor_id) == LOGITECH_VENDOR_ID:
@@ -156,7 +202,7 @@ def is_logitech_camera_info(
 
 
 def normalize_usb_camera_info(raw_info: Any) -> UsbCameraCandidate:
-    """Convert a `cscore.UsbCameraInfo` (or duck-typed test double) into `UsbCameraCandidate`."""
+    """Convert a cscore.UsbCameraInfo object into UsbCameraCandidate."""
     dev = int(getattr(raw_info, "dev", 0))
     path = str(getattr(raw_info, "path", f"/dev/video{dev}"))
     name = str(getattr(raw_info, "name", f"USB Camera {dev}"))
@@ -183,10 +229,7 @@ def normalize_usb_camera_info(raw_info: Any) -> UsbCameraCandidate:
 def identify_usb_cameras(
     enumerator: Optional[Callable[[], Sequence[Any]]] = None,
 ) -> List[UsbCameraCandidate]:
-    """
-    Enumerate all USB cameras currently visible to `cscore` and return normalized
-    `UsbCameraCandidate` entries.
-    """
+    """Enumerate connected USB cameras via cscore."""
     enum_fn = enumerator or cscore.UsbCamera.enumerateUsbCameras
     try:
         raw_list = list(enum_fn())
@@ -227,6 +270,198 @@ def select_target_usb_camera(
     return candidates[0]
 
 
+def detect_yellow_fuel_ball(
+    frame_bgr: Any,
+    config: Optional[YellowThresholdConfig] = None,
+    hfov_deg: float = DEFAULT_C270_HFOV_DEG,
+) -> YellowBallDetection:
+    """
+    Detect the strongest compact yellow Fuel ball blob in a BGR image using pure NumPy.
+    Returns pixel bounding box and approximate horizontal bearing (+left / -right).
+    """
+    if np is None or frame_bgr is None:
+        return YellowBallDetection()
+    if not hasattr(frame_bgr, "ndim") or frame_bgr.ndim != 3 or frame_bgr.shape[2] < 3:
+        return YellowBallDetection()
+
+    height, width = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+    if height < 8 or width < 8:
+        return YellowBallDetection()
+
+    cfg = config or YellowThresholdConfig()
+
+    # Downsample for fast connected-component search on roboRIO CPU
+    step = 4 if (width >= 160 and height >= 120) else 2
+    sub = frame_bgr[::step, ::step, :3].astype(np.float32)
+    b = sub[:, :, 0]
+    g = sub[:, :, 1]
+    r = sub[:, :, 2]
+
+    max_c = np.maximum(np.maximum(r, g), b)
+    min_c = np.minimum(np.minimum(r, g), b)
+    delta = max_c - min_c
+
+    # OpenCV-scale HSV: H in [0, 180], S in [0, 255], V in [0, 255]
+    val = max_c
+    sat = np.where(max_c > 1e-3, (delta / np.maximum(max_c, 1e-3)) * 255.0, 0.0)
+
+    safe_delta = np.where(delta > 1e-3, delta, 1.0)
+    hue_deg = np.zeros_like(max_c)
+    r_dom = (delta > 1e-3) & (max_c == r)
+    g_dom = (delta > 1e-3) & (max_c == g) & (~r_dom)
+    b_dom = (delta > 1e-3) & (~r_dom) & (~g_dom)
+
+    hue_deg[r_dom] = (60.0 * ((g[r_dom] - b[r_dom]) / safe_delta[r_dom])) % 360.0
+    hue_deg[g_dom] = 60.0 * (((b[g_dom] - r[g_dom]) / safe_delta[g_dom]) + 2.0)
+    hue_deg[b_dom] = 60.0 * (((r[b_dom] - g[b_dom]) / safe_delta[b_dom]) + 4.0)
+    hue_cv = hue_deg * 0.5
+
+    mask = (
+        (hue_cv >= cfg.h_min)
+        & (hue_cv <= cfg.h_max)
+        & (sat >= cfg.s_min)
+        & (val >= cfg.v_min)
+    )
+
+    sh, sw = mask.shape
+    total_cells = sh * sw
+    min_cells = max(3, int(math.ceil((cfg.min_area_pct / 100.0) * total_cells)))
+    if int(mask.sum()) < min_cells:
+        return YellowBallDetection()
+
+    visited = np.zeros((sh, sw), dtype=bool)
+    ys, xs = np.nonzero(mask)
+
+    best_score = -1.0
+    best_blob: Optional[Tuple[int, int, int, int, float, float, int, float]] = None
+
+    for start_y, start_x in zip(ys.tolist(), xs.tolist()):
+        if visited[start_y, start_x]:
+            continue
+        q: deque[Tuple[int, int]] = deque([(start_y, start_x)])
+        visited[start_y, start_x] = True
+
+        count = 0
+        sum_x = 0
+        sum_y = 0
+        min_x = max_x = start_x
+        min_y = max_y = start_y
+
+        while q:
+            cy, cx = q.popleft()
+            count += 1
+            sum_x += cx
+            sum_y += cy
+            if cx < min_x:
+                min_x = cx
+            if cx > max_x:
+                max_x = cx
+            if cy < min_y:
+                min_y = cy
+            if cy > max_y:
+                max_y = cy
+
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < sh and 0 <= nx < sw and not visited[ny, nx] and mask[ny, nx]:
+                    visited[ny, nx] = True
+                    q.append((ny, nx))
+
+        if count < min_cells:
+            continue
+
+        bw = (max_x - min_x) + 1
+        bh = (max_y - min_y) + 1
+        aspect = max(bw / max(1, bh), bh / max(1, bw))
+        if aspect > cfg.max_aspect_ratio:
+            continue
+
+        fill_ratio = count / float(bw * bh)
+        # Prefer larger, rounder blobs (a circle fills ~pi/4 = 0.785 of its bounding box)
+        shape_score = max(0.25, 1.0 - abs(fill_ratio - 0.785))
+        score = count * shape_score
+        if score > best_score:
+            best_score = score
+            best_blob = (
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+                sum_x / float(count),
+                sum_y / float(count),
+                count,
+                fill_ratio,
+            )
+
+    if best_blob is None:
+        return YellowBallDetection()
+
+    min_x, min_y, max_x, max_y, avg_x, avg_y, cell_count, fill_ratio = best_blob
+    x1 = max(0, min(width - 1, min_x * step))
+    y1 = max(0, min(height - 1, min_y * step))
+    x2 = max(0, min(width - 1, (max_x + 1) * step - 1))
+    y2 = max(0, min(height - 1, (max_y + 1) * step - 1))
+    center_x = max(0, min(width - 1, int(round((avg_x + 0.5) * step))))
+    center_y = max(0, min(height - 1, int(round((avg_y + 0.5) * step))))
+
+    area_px = cell_count * step * step
+    area_pct = (cell_count / float(total_cells)) * 100.0
+
+    half_w = width / 2.0
+    norm_x = (center_x - half_w) / half_w
+    bearing_deg = -math.degrees(
+        math.atan(norm_x * math.tan(math.radians(hfov_deg / 2.0)))
+    )
+    confidence = min(0.99, max(0.35, fill_ratio * min(1.0, area_pct / 2.5 + 0.45)))
+
+    return YellowBallDetection(
+        detected=True,
+        center_x=center_x,
+        center_y=center_y,
+        bbox=(x1, y1, x2, y2),
+        area_px=area_px,
+        area_pct=round(area_pct, 2),
+        bearing_deg=round(bearing_deg, 1),
+        confidence=round(confidence, 2),
+        distance_m=None,
+    )
+
+
+def annotate_diagnostic_frame(
+    frame_bgr: Any, detection: YellowBallDetection
+) -> Any:
+    """Draw center guide lines and the detected yellow ball bounding box using pure NumPy."""
+    if np is None or frame_bgr is None:
+        return frame_bgr
+    out = frame_bgr.copy()
+    h, w = out.shape[0], out.shape[1]
+    mid_x = w // 2
+    mid_y = h // 2
+
+    # Cyan center crosshair (BGR: 240, 210, 40)
+    out[:, max(0, mid_x - 1) : min(w, mid_x + 1)] = (240, 210, 40)
+    out[max(0, mid_y - 1) : min(h, mid_y + 1), max(0, mid_x - 14) : min(w, mid_x + 15)] = (
+        240,
+        210,
+        40,
+    )
+
+    if detection.detected and detection.bbox is not None:
+        x1, y1, x2, y2 = detection.bbox
+        thickness = 2
+        green = (40, 235, 60)
+        out[y1 : min(h, y1 + thickness), x1 : x2 + 1] = green
+        out[max(0, y2 - thickness + 1) : y2 + 1, x1 : x2 + 1] = green
+        out[y1 : y2 + 1, x1 : min(w, x1 + thickness)] = green
+        out[y1 : y2 + 1, max(0, x2 - thickness + 1) : x2 + 1] = green
+
+        if detection.center_x is not None and detection.center_y is not None:
+            cx, cy = detection.center_x, detection.center_y
+            out[max(0, cy - 1) : min(h, cy + 2), max(0, cx - 8) : min(w, cx + 9)] = green
+            out[max(0, cy - 8) : min(h, cy + 9), max(0, cx - 1) : min(w, cx + 2)] = green
+
+    return out
+
+
 class CameraDiagnosticMonitor:
     """Tracks USB camera connection state and whether frames are arriving on time."""
 
@@ -240,12 +475,14 @@ class CameraDiagnosticMonitor:
         stale_timeout_s: float = DEFAULT_STALE_TIMEOUT_S,
         startup_grace_s: float = DEFAULT_STARTUP_GRACE_S,
         mjpeg_port: int = DEFAULT_MJPEG_PORT,
+        overlay_port: int = DEFAULT_OVERLAY_PORT,
         diagnostic_http_port: int = DEFAULT_DIAGNOSTIC_HTTP_PORT,
         team_number: int = 10070,
     ) -> None:
         self.stale_timeout_s = max(0.1, float(stale_timeout_s))
         self.startup_grace_s = max(0.1, float(startup_grace_s))
         self.mjpeg_port = int(mjpeg_port)
+        self.overlay_port = int(overlay_port)
         self.diagnostic_http_port = int(diagnostic_http_port)
         self.team_number = int(team_number)
 
@@ -254,7 +491,7 @@ class CameraDiagnosticMonitor:
         self._last_frame_wall_time_s: Optional[float] = None
         self._connected_since_s: Optional[float] = None
 
-    def _build_urls(self) -> tuple[List[str], List[str]]:
+    def _build_urls(self) -> tuple[List[str], List[str], List[str]]:
         hosts = [
             f"roborio-{self.team_number}-frc.local",
             "172.22.11.2",
@@ -263,10 +500,13 @@ class CameraDiagnosticMonitor:
         stream_urls = [
             f"http://{h}:{self.mjpeg_port}/?action=stream" for h in hosts
         ]
+        overlay_urls = [
+            f"http://{h}:{self.overlay_port}/?action=stream" for h in hosts
+        ]
         dashboard_urls = [
             f"http://{h}:{self.diagnostic_http_port}/" for h in hosts
         ]
-        return stream_urls, dashboard_urls
+        return stream_urls, overlay_urls, dashboard_urls
 
     def update(
         self,
@@ -283,6 +523,9 @@ class CameraDiagnosticMonitor:
         target_fps: int = DEFAULT_STREAM_FPS,
         mean_brightness: Optional[float] = None,
         fallback_dev: int = 0,
+        image_rotated_180: bool = False,
+        ball_detection: Optional[YellowBallDetection] = None,
+        yellow_thresholds: Optional[YellowThresholdConfig] = None,
     ) -> CameraDiagnosticSnapshot:
         now_val = float(now_s)
         cam_name = (
@@ -382,7 +625,10 @@ class CameraDiagnosticMonitor:
                         f"(stale threshold {self.stale_timeout_s:.2f}s; last frame #{self.frame_count})."
                     )
 
-        stream_urls, dashboard_urls = self._build_urls()
+        stream_urls, overlay_urls, dashboard_urls = self._build_urls()
+        det = ball_detection if (receiving_fresh and ball_detection is not None) else YellowBallDetection()
+        thresh = yellow_thresholds or YellowThresholdConfig()
+
         return CameraDiagnosticSnapshot(
             source=HARDWARE_DIAGNOSTIC_SOURCE,
             status=status,
@@ -412,9 +658,14 @@ class CameraDiagnosticMonitor:
                 else None
             ),
             mjpeg_stream_port=self.mjpeg_port,
+            overlay_stream_port=self.overlay_port,
             diagnostic_http_port=self.diagnostic_http_port,
             stream_urls=stream_urls,
+            overlay_stream_urls=overlay_urls,
             dashboard_urls=dashboard_urls,
+            image_rotated_180=bool(image_rotated_180),
+            ball_detection=det.to_dict(),
+            yellow_thresholds=thresh.to_dict(),
         )
 
 
@@ -422,8 +673,9 @@ def publish_snapshot_to_networktables(
     snapshot: CameraDiagnosticSnapshot,
     nt_inst: Optional[NetworkTableInstance] = None,
 ) -> None:
-    """Publish snapshot to networktables."""
+    """Publish camera diagnostic and ball tracking status to NetworkTables."""
     inst = nt_inst or NetworkTableInstance.getDefault()
+    det = snapshot.ball_detection or {}
     for table_path in ("CameraDiagnostic", "SmartDashboard/CameraDiagnostic"):
         tbl = inst.getTable(table_path)
         tbl.putString("Source", snapshot.source)
@@ -447,6 +699,22 @@ def publish_snapshot_to_networktables(
         tbl.putNumber("ActualFPS", snapshot.actual_fps)
         tbl.putNumber("ActualDataRateKbps", snapshot.actual_data_rate_kbps)
         tbl.putString("Resolution", snapshot.resolution)
+        tbl.putBoolean("ImageRotated180", snapshot.image_rotated_180)
+        tbl.putBoolean("BallDetected", bool(det.get("detected", False)))
+        tbl.putNumber(
+            "BallBearingDeg",
+            float(det["bearing_deg"]) if det.get("bearing_deg") is not None else 0.0,
+        )
+        tbl.putNumber("BallAreaPct", float(det.get("area_pct", 0.0)))
+        tbl.putNumber(
+            "BallCenterX",
+            int(det["center_x"]) if det.get("center_x") is not None else -1,
+        )
+        tbl.putNumber(
+            "BallCenterY",
+            int(det["center_y"]) if det.get("center_y") is not None else -1,
+        )
+        tbl.putNumber("BallConfidence", float(det.get("confidence", 0.0)))
         tbl.putString("MountCalibrationStatus", snapshot.mount_calibration_status)
         tbl.putBoolean(
             "MotorControllersConstructed", snapshot.motor_controllers_constructed
@@ -454,12 +722,17 @@ def publish_snapshot_to_networktables(
         tbl.putBoolean("ActuatorsCommanded", snapshot.actuators_commanded)
         if snapshot.stream_urls:
             tbl.putString("PrimaryStreamUrl", snapshot.stream_urls[0])
+        if snapshot.overlay_stream_urls:
+            tbl.putString("OverlayStreamUrl", snapshot.overlay_stream_urls[0])
         if snapshot.dashboard_urls:
             tbl.putString("PrimaryDashboardUrl", snapshot.dashboard_urls[0])
 
 
-def render_diagnostic_html(mjpeg_port: int = DEFAULT_MJPEG_PORT) -> str:
-    """Render diagnostic html."""
+def render_diagnostic_html(
+    mjpeg_port: int = DEFAULT_MJPEG_PORT,
+    overlay_port: int = DEFAULT_OVERLAY_PORT,
+) -> str:
+    """Return the diagnostic HTML dashboard with raw/overlay toggle and live tuning."""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -537,6 +810,23 @@ def render_diagnostic_html(mjpeg_port: int = DEFAULT_MJPEG_PORT) -> str:
       letter-spacing: 0.04em;
       color: var(--muted);
     }}
+    .toolbar {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 10px;
+    }}
+    .btn {{
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      padding: 6px 12px;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }}
+    .btn.active {{ background: #0284c7; border-color: #38bdf8; }}
     .video-box {{
       width: 100%;
       min-height: 260px;
@@ -556,9 +846,20 @@ def render_diagnostic_html(mjpeg_port: int = DEFAULT_MJPEG_PORT) -> str:
       display: block;
     }}
     table {{ width: 100%; border-collapse: collapse; font-size: 14px; }}
-    td {{ padding: 7px 4px; border-bottom: 1px solid rgba(148, 163, 184, 0.15); }}
+    td {{ padding: 6px 4px; border-bottom: 1px solid rgba(148, 163, 184, 0.15); }}
     td:first-child {{ color: var(--muted); width: 44%; }}
     td:last-child {{ font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-weight: 600; }}
+    .sliders {{
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px 14px;
+      font-size: 12px;
+      color: var(--muted);
+    }}
+    .sliders input {{ width: 100%; }}
     .note {{
       margin-top: 12px;
       font-size: 13px;
@@ -581,50 +882,93 @@ def render_diagnostic_html(mjpeg_port: int = DEFAULT_MJPEG_PORT) -> str:
   </div>
 
   <div id="statusBanner" class="banner warn">
-    Connecting to camera diagnostic worker…
+    Connecting to camera diagnostic worker...
   </div>
 
   <div class="grid">
     <div class="card">
-      <h2>Live USB Camera Stream (Port {mjpeg_port})</h2>
+      <h2>Live USB Camera Stream</h2>
+      <div class="toolbar">
+        <button id="btnOverlay" class="btn active" onclick="setStreamView('overlay')">Tracking Overlay (Port {overlay_port})</button>
+        <button id="btnRaw" class="btn" onclick="setStreamView('raw')">Raw C270 Feed (Port {mjpeg_port})</button>
+        <button id="btnFlip" class="btn" onclick="toggleFlip()">Flip Image 180&deg;</button>
+      </div>
       <div class="video-box">
         <img id="mjpegStream" alt="Live MJPEG Stream from Logitech C270" />
       </div>
       <div class="note">
-        Direct MJPEG stream URL: <a id="rawStreamLink" href="#" target="_blank" rel="noopener">open raw stream</a>
-        &bull; Acceptance test: move a yellow Fuel ball in front of the mounted C270 and verify smooth live video updates.
+        Raw stream: <a id="rawStreamLink" href="#" target="_blank" rel="noopener">raw</a> |
+        Overlay stream: <a id="overlayStreamLink" href="#" target="_blank" rel="noopener">overlay</a><br />
+        Hold or roll a yellow Fuel ball in front of the C270 to verify live video and green bounding-box tracking.
       </div>
     </div>
 
     <div class="card">
-      <h2>Connection &amp; Frame Freshness Telemetry</h2>
+      <h2>Connection, Freshness &amp; Ball Tracking</h2>
       <table>
         <tbody>
           <tr><td>Diagnostic Status</td><td id="valStatus">-</td></tr>
           <tr><td>Camera Connected</td><td id="valConnected">-</td></tr>
           <tr><td>Receiving Fresh Frames</td><td id="valFresh">-</td></tr>
+          <tr><td>Yellow Fuel Ball</td><td id="valBall">-</td></tr>
+          <tr><td>Ball Bearing (Approx)</td><td id="valBearing">-</td></tr>
+          <tr><td>Ball Center / Area</td><td id="valBallPos">-</td></tr>
+          <tr><td>Image Orientation</td><td id="valFlip">Normal (0 deg)</td></tr>
           <tr><td>Detected Camera Name</td><td id="valCamName">-</td></tr>
           <tr><td>USB Device Path</td><td id="valPath">-</td></tr>
           <tr><td>USB VID:PID / C270 Match</td><td id="valVidPid">-</td></tr>
           <tr><td>Resolution &amp; FPS</td><td id="valResFps">-</td></tr>
-          <tr><td>Frames Received</td><td id="valFrames">-</td></tr>
-          <tr><td>Last Frame Age</td><td id="valAge">-</td></tr>
+          <tr><td>Frames Received / Age</td><td id="valFrames">-</td></tr>
           <tr><td>Mean Frame Brightness</td><td id="valBrightness">-</td></tr>
           <tr><td>Vision Data Source</td><td id="valSource">-</td></tr>
           <tr><td>Mount Calibration</td><td id="valMount">-</td></tr>
         </tbody>
       </table>
+
+      <div class="sliders">
+        <label>Hue Min (<span id="lblHMin">16</span>)<input id="slHMin" type="range" min="0" max="60" value="16" onchange="sendConfig()" /></label>
+        <label>Hue Max (<span id="lblHMax">38</span>)<input id="slHMax" type="range" min="15" max="90" value="38" onchange="sendConfig()" /></label>
+        <label>Sat Min (<span id="lblSMin">95</span>)<input id="slSMin" type="range" min="20" max="240" value="95" onchange="sendConfig()" /></label>
+        <label>Val Min (<span id="lblVMin">85</span>)<input id="slVMin" type="range" min="20" max="240" value="85" onchange="sendConfig()" /></label>
+      </div>
     </div>
   </div>
 
   <script>
     const mjpegPort = {mjpeg_port};
+    const overlayPort = {overlay_port};
     const host = window.location.hostname || "172.22.11.2";
-    const streamUrl = "http://" + host + ":" + mjpegPort + "/?action=stream";
-    document.getElementById("mjpegStream").src = streamUrl;
-    const rawLink = document.getElementById("rawStreamLink");
-    rawLink.href = streamUrl;
-    rawLink.textContent = streamUrl;
+    const rawUrl = "http://" + host + ":" + mjpegPort + "/?action=stream";
+    const overlayUrl = "http://" + host + ":" + overlayPort + "/?action=stream";
+
+    document.getElementById("rawStreamLink").href = rawUrl;
+    document.getElementById("rawStreamLink").textContent = rawUrl;
+    document.getElementById("overlayStreamLink").href = overlayUrl;
+    document.getElementById("overlayStreamLink").textContent = overlayUrl;
+
+    function setStreamView(mode) {{
+      document.getElementById("btnOverlay").classList.toggle("active", mode === "overlay");
+      document.getElementById("btnRaw").classList.toggle("active", mode === "raw");
+      document.getElementById("mjpegStream").src = (mode === "overlay" ? overlayUrl : rawUrl);
+    }}
+    setStreamView("overlay");
+
+    async function toggleFlip() {{
+      await fetch("/toggle_rotate180", {{ cache: "no-store" }});
+      pollStatus();
+    }}
+
+    async function sendConfig() {{
+      const hMin = document.getElementById("slHMin").value;
+      const hMax = document.getElementById("slHMax").value;
+      const sMin = document.getElementById("slSMin").value;
+      const vMin = document.getElementById("slVMin").value;
+      document.getElementById("lblHMin").textContent = hMin;
+      document.getElementById("lblHMax").textContent = hMax;
+      document.getElementById("lblSMin").textContent = sMin;
+      document.getElementById("lblVMin").textContent = vMin;
+      await fetch(`/config?h_min=${{hMin}}&h_max=${{hMax}}&s_min=${{sMin}}&v_min=${{vMin}}`, {{ cache: "no-store" }});
+    }}
 
     async function pollStatus() {{
       try {{
@@ -639,15 +983,20 @@ def render_diagnostic_html(mjpeg_port: int = DEFAULT_MJPEG_PORT) -> str:
         }} else {{
           banner.className = "banner err";
         }}
+        const det = s.ball_detection || {{}};
         document.getElementById("valStatus").textContent = s.status;
         document.getElementById("valConnected").textContent = s.connected ? "YES (Connected)" : "NO (Missing / Disconnected)";
         document.getElementById("valFresh").textContent = s.receiving_fresh_frames ? "YES (Fresh Video)" : (s.is_stale ? "NO (STALE VIDEO)" : "NO");
+        document.getElementById("valBall").textContent = det.detected ? "DETECTED (conf " + Math.round((det.confidence || 0) * 100) + "%)" : "No yellow ball";
+        document.getElementById("valBearing").textContent = det.detected && det.bearing_deg !== null ? ((det.bearing_deg >= 0 ? "+" : "") + det.bearing_deg.toFixed(1) + " deg (+left / -right)") : "-";
+        document.getElementById("valBallPos").textContent = det.detected ? ("(" + det.center_x + ", " + det.center_y + ") px | " + (det.area_pct || 0).toFixed(2) + "% area") : "-";
+        document.getElementById("valFlip").textContent = s.image_rotated_180 ? "Rotated 180 deg" : "Normal (0 deg)";
+        document.getElementById("btnFlip").classList.toggle("active", Boolean(s.image_rotated_180));
         document.getElementById("valCamName").textContent = s.camera_name + " (Enumerated: " + s.enumerated_camera_count + ")";
         document.getElementById("valPath").textContent = s.device_path + " (dev " + s.device_index + ")";
         document.getElementById("valVidPid").textContent = s.vendor_product_hex + (s.is_logitech_c270 ? " (Logitech C270 Confirmed)" : "");
         document.getElementById("valResFps").textContent = s.resolution + " @ " + s.actual_fps.toFixed(1) + " FPS (" + s.actual_data_rate_kbps.toFixed(1) + " kB/s)";
-        document.getElementById("valFrames").textContent = String(s.frame_count);
-        document.getElementById("valAge").textContent = s.frame_age_ms !== null ? (s.frame_age_ms.toFixed(0) + " ms") : "No frames yet";
+        document.getElementById("valFrames").textContent = String(s.frame_count) + " (" + (s.frame_age_ms !== null ? (s.frame_age_ms.toFixed(0) + " ms age") : "no frames") + ")";
         document.getElementById("valBrightness").textContent = s.mean_brightness !== null ? (s.mean_brightness.toFixed(1) + " / 255") : "N/A";
         document.getElementById("valSource").textContent = s.source;
         document.getElementById("valMount").textContent = s.mount_calibration_status;
@@ -666,18 +1015,26 @@ def render_diagnostic_html(mjpeg_port: int = DEFAULT_MJPEG_PORT) -> str:
 
 
 class _DiagnosticStatusHttpServer:
-    """Lightweight HTTP server exposing `/` (HTML dashboard) and `/status` (JSON snapshot)."""
+    """HTTP server exposing `/` (dashboard), `/status` (JSON), `/toggle_rotate180`, and `/config`."""
 
     def __init__(
         self,
         port: int,
         mjpeg_port: int,
+        overlay_port: int,
         snapshot_supplier: Callable[[], CameraDiagnosticSnapshot],
+        on_toggle_rotate: Optional[Callable[[], bool]] = None,
+        on_update_thresholds: Optional[Callable[[Dict[str, str]], Dict[str, Any]]] = None,
     ) -> None:
         self.port = int(port)
         self.mjpeg_port = int(mjpeg_port)
+        self.overlay_port = int(overlay_port)
         self._snapshot_supplier = snapshot_supplier
-        self._html_bytes = render_diagnostic_html(self.mjpeg_port).encode("utf-8")
+        self._on_toggle_rotate = on_toggle_rotate
+        self._on_update_thresholds = on_update_thresholds
+        self._html_bytes = render_diagnostic_html(
+            self.mjpeg_port, self.overlay_port
+        ).encode("utf-8")
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -685,16 +1042,35 @@ class _DiagnosticStatusHttpServer:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
+            def _write_json(self, obj: Dict[str, Any]) -> None:
+                payload = json.dumps(obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
             def do_GET(self) -> None:
-                if self.path.startswith("/status"):
+                parsed = urlparse(self.path)
+                if parsed.path == "/status":
                     snap = outer._snapshot_supplier()
-                    payload = json.dumps(snap.to_dict()).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
+                    self._write_json(snap.to_dict())
+                elif parsed.path == "/toggle_rotate180":
+                    val = (
+                        outer._on_toggle_rotate()
+                        if outer._on_toggle_rotate is not None
+                        else False
+                    )
+                    self._write_json({"ok": True, "image_rotated_180": val})
+                elif parsed.path == "/config":
+                    params = {k: v[0] for k, v in parse_qs(parsed.query).items() if v}
+                    updated = (
+                        outer._on_update_thresholds(params)
+                        if outer._on_update_thresholds is not None
+                        else {}
+                    )
+                    self._write_json({"ok": True, "yellow_thresholds": updated})
                 else:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -742,14 +1118,16 @@ def run_worker_loop(
     height: int = DEFAULT_STREAM_HEIGHT,
     fps: int = DEFAULT_STREAM_FPS,
     mjpeg_port: int = DEFAULT_MJPEG_PORT,
+    overlay_port: int = DEFAULT_OVERLAY_PORT,
     diagnostic_http_port: int = DEFAULT_DIAGNOSTIC_HTTP_PORT,
     stale_timeout_s: float = DEFAULT_STALE_TIMEOUT_S,
     startup_grace_s: float = DEFAULT_STARTUP_GRACE_S,
+    rotate_180: bool = False,
     status_file: Optional[Path] = DEFAULT_STATUS_FILE,
     duration_s: Optional[float] = None,
     stop_event: Optional[threading.Event] = None,
 ) -> CameraDiagnosticSnapshot:
-    """Run worker loop."""
+    """Capture frames from the USB camera, detect yellow balls, and serve raw + overlay streams."""
     candidates = identify_usb_cameras()
     selected = select_target_usb_camera(
         candidates, preferred_dev=preferred_dev, preferred_path=preferred_path
@@ -768,15 +1146,12 @@ def run_worker_loop(
     camera.setConnectionStrategy(
         cscore.VideoSource.ConnectionStrategy.kConnectionKeepOpen
     )
-    # Request MJPEG first for low roboRIO USB & CPU overhead, falling back to resolution/FPS
     if not camera.setVideoMode(
         cscore.VideoMode.PixelFormat.kMJPEG, int(width), int(height), int(fps)
     ):
         camera.setResolution(int(width), int(height))
         camera.setFPS(int(fps))
 
-    # Start standard CameraServer MJPEG server (default port 1181) and also attach
-    # an explicit MjpegServer if a custom port was requested.
     mjpeg_server = cscore.CameraServer.startAutomaticCapture(camera)
     actual_mjpeg_port = int(mjpeg_server.getPort())
     custom_mjpeg_server: Optional[cscore.MjpegServer] = None
@@ -790,9 +1165,26 @@ def run_worker_loop(
         except Exception as exc:
             logger.warning("Could not bind custom MJPEG port %s: %s", mjpeg_port, exc)
 
-    # Attach a CvSink so cscore actively pulls frames from the USB camera even
-    # before a web browser connects to the MJPEG stream, letting us verify frame
-    # freshness and image brightness in real time.
+    # Secondary annotated MJPEG stream showing the yellow Fuel ball bounding box
+    overlay_source = cscore.CvSource(
+        f"{DEFAULT_CAMERA_NAME}_Overlay",
+        cscore.VideoMode.PixelFormat.kBGR,
+        int(width),
+        int(height),
+        int(fps),
+    )
+    overlay_source.setConnected(True)
+    actual_overlay_port = int(overlay_port)
+    overlay_server: Optional[cscore.MjpegServer] = None
+    try:
+        overlay_server = cscore.MjpegServer(
+            f"serve_{DEFAULT_CAMERA_NAME}_overlay_{overlay_port}", int(overlay_port)
+        )
+        overlay_server.setSource(overlay_source)
+        actual_overlay_port = int(overlay_server.getPort())
+    except Exception as exc:
+        logger.warning("Could not bind overlay MJPEG port %s: %s", overlay_port, exc)
+
     cv_sink = cscore.CameraServer.getVideo(camera)
     cv_sink.setEnabled(True)
     frame_buf = (
@@ -805,10 +1197,13 @@ def run_worker_loop(
         stale_timeout_s=stale_timeout_s,
         startup_grace_s=startup_grace_s,
         mjpeg_port=actual_mjpeg_port,
+        overlay_port=actual_overlay_port,
         diagnostic_http_port=diagnostic_http_port,
     )
 
-    latest_lock = threading.Lock()
+    state_lock = threading.Lock()
+    runtime_rotate = bool(rotate_180)
+    thresholds = YellowThresholdConfig()
     latest_snapshot = monitor.update(
         now_s=time.monotonic(),
         enumerated_cameras=candidates,
@@ -819,16 +1214,39 @@ def run_worker_loop(
         frame_height=height,
         target_fps=fps,
         fallback_dev=target_dev,
+        image_rotated_180=runtime_rotate,
+        yellow_thresholds=thresholds,
     )
 
     def get_latest_snapshot() -> CameraDiagnosticSnapshot:
-        with latest_lock:
+        with state_lock:
             return latest_snapshot
+
+    def toggle_rotate() -> bool:
+        nonlocal runtime_rotate
+        with state_lock:
+            runtime_rotate = not runtime_rotate
+            return runtime_rotate
+
+    def update_thresholds(params: Dict[str, str]) -> Dict[str, Any]:
+        with state_lock:
+            if "h_min" in params:
+                thresholds.h_min = max(0, min(180, int(params["h_min"])))
+            if "h_max" in params:
+                thresholds.h_max = max(thresholds.h_min, min(180, int(params["h_max"])))
+            if "s_min" in params:
+                thresholds.s_min = max(0, min(255, int(params["s_min"])))
+            if "v_min" in params:
+                thresholds.v_min = max(0, min(255, int(params["v_min"])))
+            return thresholds.to_dict()
 
     http_srv = _DiagnosticStatusHttpServer(
         port=diagnostic_http_port,
         mjpeg_port=actual_mjpeg_port,
+        overlay_port=actual_overlay_port,
         snapshot_supplier=get_latest_snapshot,
+        on_toggle_rotate=toggle_rotate,
+        on_update_thresholds=update_thresholds,
     )
     http_srv.start()
 
@@ -836,6 +1254,7 @@ def run_worker_loop(
     last_enum_mono = start_mono
     mean_brightness: Optional[float] = None
     actual_w, actual_h = int(width), int(height)
+    latest_detection = YellowBallDetection()
 
     try:
         while True:
@@ -845,7 +1264,6 @@ def run_worker_loop(
             if duration_s is not None and (now_mono - start_mono) >= float(duration_s):
                 break
 
-            # Re-enumerate USB cameras every 1.0s to catch hot-plug or unplug events
             if (now_mono - last_enum_mono) >= 1.0:
                 candidates = identify_usb_cameras()
                 selected = select_target_usb_camera(
@@ -855,13 +1273,34 @@ def run_worker_loop(
                 )
                 last_enum_mono = now_mono
 
+            with state_lock:
+                cur_rotate = runtime_rotate
+                cur_thresh = YellowThresholdConfig(
+                    h_min=thresholds.h_min,
+                    h_max=thresholds.h_max,
+                    s_min=thresholds.s_min,
+                    v_min=thresholds.v_min,
+                    min_area_pct=thresholds.min_area_pct,
+                    max_aspect_ratio=thresholds.max_aspect_ratio,
+                )
+
             grab_ts_us = 0
             if frame_buf is not None:
                 try:
                     grab_ts_us, frame_buf = cv_sink.grabFrame(frame_buf, timeout=0.15)
                     if grab_ts_us > 0 and frame_buf is not None and frame_buf.size > 0:
-                        actual_h, actual_w = int(frame_buf.shape[0]), int(frame_buf.shape[1])
-                        mean_brightness = float(frame_buf.mean())
+                        work_frame = (
+                            np.ascontiguousarray(frame_buf[::-1, ::-1])
+                            if cur_rotate
+                            else frame_buf
+                        )
+                        actual_h, actual_w = int(work_frame.shape[0]), int(work_frame.shape[1])
+                        mean_brightness = float(work_frame.mean())
+                        latest_detection = detect_yellow_fuel_ball(
+                            work_frame, config=cur_thresh
+                        )
+                        annotated = annotate_diagnostic_frame(work_frame, latest_detection)
+                        overlay_source.putFrame(annotated)
                 except Exception:
                     grab_ts_us = 0
             else:
@@ -881,8 +1320,11 @@ def run_worker_loop(
                 target_fps=fps,
                 mean_brightness=mean_brightness,
                 fallback_dev=target_dev,
+                image_rotated_180=cur_rotate,
+                ball_detection=latest_detection,
+                yellow_thresholds=cur_thresh,
             )
-            with latest_lock:
+            with state_lock:
                 latest_snapshot = snap
 
             publish_snapshot_to_networktables(snap)
@@ -904,7 +1346,7 @@ def run_worker_loop(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Main."""
+    """Run the camera diagnostic worker process."""
     parser = argparse.ArgumentParser(
         description="Team 10070 Separate-Process USB Camera Diagnostic Worker (cscore)"
     )
@@ -913,18 +1355,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--width", type=int, default=DEFAULT_STREAM_WIDTH, help="Stream width in pixels")
     parser.add_argument("--height", type=int, default=DEFAULT_STREAM_HEIGHT, help="Stream height in pixels")
     parser.add_argument("--fps", type=int, default=DEFAULT_STREAM_FPS, help="Target stream FPS")
-    parser.add_argument("--mjpeg-port", type=int, default=DEFAULT_MJPEG_PORT, help="MJPEG stream HTTP port")
+    parser.add_argument("--mjpeg-port", type=int, default=DEFAULT_MJPEG_PORT, help="Raw MJPEG stream HTTP port")
+    parser.add_argument("--overlay-port", type=int, default=DEFAULT_OVERLAY_PORT, help="Overlay MJPEG stream HTTP port")
     parser.add_argument(
         "--status-port",
         type=int,
         default=DEFAULT_DIAGNOSTIC_HTTP_PORT,
-        help="Diagnostic status web dashboard HTTP port",
+        help="Diagnostic web dashboard HTTP port",
     )
     parser.add_argument(
         "--stale-timeout",
         type=float,
         default=DEFAULT_STALE_TIMEOUT_S,
         help="Seconds without a new frame before flagging STALE_VIDEO",
+    )
+    parser.add_argument(
+        "--rotate180",
+        action="store_true",
+        help="Rotate captured image 180 degrees if the C270 is mounted upside down",
     )
     parser.add_argument(
         "--status-file",
@@ -939,8 +1387,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Optional run duration in seconds (default: run until interrupted)",
     )
 
-    # When launched via `python3 -m cscore cscore_camera_worker.py:main`, sys.argv
-    # belongs to `cscore.__main__`, so only parse custom CLI flags when invoked directly.
     if argv is not None:
         args = parser.parse_args(list(argv))
     elif Path(sys.argv[0]).name == Path(__file__).name:
@@ -948,7 +1394,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         args = parser.parse_args([])
 
-    # Start NetworkTables client/server if not already started by `python -m cscore`
     nt_inst = NetworkTableInstance.getDefault()
     if not nt_inst.isConnected():
         nt_inst.startServer()
@@ -960,8 +1405,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         height=args.height,
         fps=args.fps,
         mjpeg_port=args.mjpeg_port,
+        overlay_port=args.overlay_port,
         diagnostic_http_port=args.status_port,
         stale_timeout_s=args.stale_timeout,
+        rotate_180=args.rotate180,
         status_file=Path(args.status_file) if args.status_file else None,
         duration_s=args.duration,
     )
